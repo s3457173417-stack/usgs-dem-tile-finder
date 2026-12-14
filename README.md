@@ -1,4 +1,4 @@
-# USGS 3DEP DEM Tile Finder for QGIS (`v0.5.1`)
+# <img src="icon.png" width="38" height="38" align="absmiddle" alt="USGS DEM Tile Finder Logo" /> USGS 3DEP DEM Tile Finder for QGIS (`v0.5.1`)
 
 [![QGIS Plugin](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.latest_version&label=QGIS%20Plugin&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
 [![QGIS Downloads](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.downloads&label=QGIS%20Downloads&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
