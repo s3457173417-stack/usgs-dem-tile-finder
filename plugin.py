@@ -173,8 +173,10 @@ class USGSDEMTileFinderPlugin:
     # ---------------- QGIS plugin lifecycle ----------------
 
     def initGui(self):
+        icon_path = os.path.join(os.path.dirname(__file__), "icon.svg")
+        icon = QIcon(icon_path) if os.path.exists(icon_path) else QIcon(":/images/themes/default/mActionAddRasterLayer.svg")
         self.action = QAction(
-            QIcon(":/images/themes/default/mActionAddRasterLayer.svg"),
+            icon,
             "USGS 3DEP DEM Tile Finder",
             self.iface.mainWindow(),
         )
