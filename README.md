@@ -1,4 +1,4 @@
-# USGS 3DEP DEM Tile Finder for QGIS (`v0.4.2`)
+# USGS 3DEP DEM Tile Finder for QGIS (`v0.5.0`)
 
 [![QGIS Plugin](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.latest_version&label=QGIS%20Plugin&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
 [![QGIS Downloads](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.downloads&label=QGIS%20Downloads&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
@@ -7,13 +7,23 @@
 [![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)](LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20Me%20a%20Coffee%20☕-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/susnzhe)
 
-Nationwide US **USGS 3DEP Digital Elevation Model (DEM)** finder, local cache manager, and downloader for QGIS (`1m`, `10m 1/3 arc-sec`, and `30m 1 arc-sec`) with automatic resolution fallback, active Parcel/vector layer detection, seamless VRT mosaic & Hillshade generation, one-click satellite basemap, and a 4-language UI (`English` default, `简体中文`, `Español`, `Français`).
+Nationwide US **USGS 3DEP Digital Elevation Model (DEM)** toolkit for QGIS (`1m`, `10m 1/3 arc-sec`, and `30m 1 arc-sec`) with US address/coordinate locator, automatic resolution fallback, active Parcel/vector layer detection, historical LiDAR version switching, queued concurrent downloads with auto-retry, seamless VRT mosaic, Parcel clipping with buffer, elevation contours (`ft` / `m`), multidirectional Multiply-blend Hillshade, Slope raster, one-click satellite basemap, and a 4-language UI (`English` default, `简体中文`, `Español`, `Français`).
 
 > ☕ **Support / 赞赏支持**: If this plugin saved you time on your GIS, surveying, or civil/hydrology projects, feel free to [Buy Me a Coffee on Ko-fi (https://ko-fi.com/susnzhe)](https://ko-fi.com/susnzhe)!
 >
 > 💬 **Feedback & Feature Requests / 欢迎大家反馈**: Found a bug, have workflow suggestions, or want new features? Everyone is warmly welcome to share feedback in [**GitHub Discussions**](https://github.com/s3457173417-stack/usgs-dem-tile-finder/discussions) or open a [**GitHub Issue**](https://github.com/s3457173417-stack/usgs-dem-tile-finder/issues) — 非常欢迎大家在讨论区留言交流、反馈使用问题或提出新功能建议！
 
 ---
+
+## What's New in `v0.5.0`
+
+- **US Address / Coordinate Quick Locator**: Enter any US address, city, ZIP code, or `lat, lon` coordinate pair directly to locate, zoom, and detect USGS DEM tiles without manually panning.
+- **Parcel / Vector Clipping (+ Buffer)**: Automatically clip imported DEMs or VRT mosaics to the active Parcel / vector layer extent plus a configurable buffer (`0–5000 m`).
+- **Auto Contours (US Feet `ft` & Meters `m`) + Slope (`°`)**: One-click GDAL contour generation (`1ft`, `2ft`, `5ft`, `10ft`, `0.5m`–`10m`) with both `ELEV_FT` and `ELEV_M` attributes & contour labels, plus optional Slope raster generation.
+- **Geographic DEM Hillshade Fix + Multiply Blend**: Automatically applies `zFactor = 1 / 111320` for geographic (`10m` / `30m`) DEMs and enables multidirectional Hillshade with `Multiply` blending so terrain never renders solid black.
+- **Historical LiDAR Version Switcher**: Choose any available historical USGS year/collection per tile in Section 4 instead of being locked to a single default version.
+- **Queued Concurrent Downloads (`max 3`) + Auto-Retry + Batch Selection**: Appends new checks safely without resetting in-flight downloads, retries transient network errors up to 2×, adds `Required / Missing / All / None` quick selectors, double-click tile zoom, and applies VRT / Clip / Terrain derivatives automatically when `Auto-import after download` is enabled.
+- **Reliability & QGIS 4 / Qt6 Fixes**: Replaced `QVariant.String`/`Int` with Qt6-safe `QMetaType` helper, stopped silent `.tif` deletion on startup (manual cleanup prompts before removing broken TIFFs), added resolution + hash to VRT filenames, fixed legend updates on language switch, fixed `es`/`fr` dynamic strings, right-click pick cancel, single-point layer support, and responsive 2-row dock header at 420px width.
 
 ## Key Features (`v0.4.0`)
 

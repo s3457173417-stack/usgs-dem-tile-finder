@@ -6,10 +6,26 @@ import os
 import re
 from pathlib import Path
 
-from qgis.PyQt.QtCore import Qt, QUrl, QUrlQuery, QVariant, QSettings
-from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon
+from qgis.PyQt.QtCore import Qt, QUrl, QUrlQuery, QSettings
+from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon, QPainter
 from qgis.PyQt.QtNetwork import QNetworkRequest, QNetworkReply
-from qgis.PyQt.QtWidgets import QAction, QApplication, QFileDialog, QTableWidgetItem
+from qgis.PyQt.QtWidgets import (
+    QAction,
+    QApplication,
+    QFileDialog,
+    QMessageBox,
+    QTableWidgetItem,
+)
+
+try:
+    from qgis.PyQt.QtCore import QMetaType
+except ImportError:
+    QMetaType = None
+
+try:
+    from qgis.PyQt.QtCore import QVariant
+except ImportError:
+    QVariant = None
 
 from qgis.core import (
     Qgis,
@@ -22,30 +38,40 @@ from qgis.core import (
     QgsFillSymbol,
     QgsGeometry,
     QgsHillshadeRenderer,
+    QgsLineSymbol,
     QgsMessageLog,
     QgsNetworkAccessManager,
     QgsPalLayerSettings,
     QgsPointXY,
     QgsProject,
+    QgsRasterLayer,
     QgsRectangle,
     QgsRendererCategory,
-    QgsRasterLayer,
-    QgsTextFormat,
+    QgsSingleSymbolRenderer,
     QgsTextBufferSettings,
+    QgsTextFormat,
     QgsVectorLayer,
     QgsVectorLayerSimpleLabeling,
+    QgsWkbTypes,
 )
 from qgis.gui import QgsMapToolEmitPoint
 
 from .core_logic import (
+    FEET_PER_METER,
+    METERS_PER_DEGREE_LAT,
     MODE_AUTO,
     MODE_USGS_10M,
     MODE_USGS_1M,
     MODE_USGS_30M,
     TILE_SIZE,
+    build_vrt_filename,
     choose_recommendations,
+    contour_interval_meters,
     deg_tile_index,
+    hillshade_z_factor,
+    mode_short_tag,
     normalize_product,
+    parse_latlon_input,
     parse_tile_from_title,
     parse_tile_identifier,
     tile_bounds,
@@ -55,11 +81,40 @@ from .core_logic import (
 from .dock import FinderDock
 
 
+PLUGIN_VERSION = "0.5.0"
 API_URL = "https://tnmaccess.nationalmap.gov/api/v1/products"
+ARCGIS_GEOCODER_URL = (
+    "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates"
+)
 DATASET_1M = "Digital Elevation Model (DEM) 1 meter"
 DATASET_10M = "National Elevation Dataset (NED) 1/3 arc-second Current"
 DATASET_30M = "National Elevation Dataset (NED) 1 arc-second Current"
 LAYER_NAME = "USGS 3DEP DEM Tiles"
+
+MAX_CONCURRENT_DOWNLOADS = 3
+MAX_DOWNLOAD_RETRIES = 2
+
+
+def _make_qgs_field(name, is_int=False):
+    """Create a QgsField compatible with both QGIS 3.28-3.36 (PyQt5) and QGIS 3.38+/4.x (PyQt6)."""
+    if QMetaType is not None:
+        mtype = QMetaType.Type.Int if is_int else QMetaType.Type.QString
+        try:
+            return QgsField(name, mtype)
+        except TypeError as exc:
+            QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+    if QVariant is not None:
+        vtype = getattr(QVariant, "Int" if is_int else "String", None)
+        if vtype is not None:
+            return QgsField(name, vtype)
+    return QgsField(name)
+
+
+def _multiply_blend_mode():
+    enum_cls = getattr(QPainter, "CompositionMode", None)
+    if enum_cls is not None and hasattr(enum_cls, "CompositionMode_Multiply"):
+        return enum_cls.CompositionMode_Multiply
+    return getattr(QPainter, "CompositionMode_Multiply", None)
 
 
 class USGSDEMTileFinderPlugin:
@@ -77,6 +132,7 @@ class USGSDEMTileFinderPlugin:
         self._last_wgs84_lonlat = None
         self._last_geom = None
         self._last_geom_crs = None
+        self._last_clip_layer_id = None
 
         self.utm_crs = None
         self.utm_zone = None
@@ -87,7 +143,11 @@ class USGSDEMTileFinderPlugin:
         self.recommendations = {}
         self.winning_project = ""
         self.tile_layer_id = None
+
         self.downloaders = []
+        self._download_queue = []
+        self._download_cancel_requested = False
+        self._batch_downloaded_tiles = set()
         self.download_targets = {}
         self.download_progress = {}
         self.download_completed_paths = set()
@@ -123,6 +183,8 @@ class USGSDEMTileFinderPlugin:
         self.iface.addToolBarIcon(self.action)
 
     def unload(self):
+        self.cancel_all_downloads()
+        self._deactivate_map_tool()
         if self.action:
             self.iface.removePluginRasterMenu("&USGS DEM Tile Finder", self.action)
             self.iface.removeToolBarIcon(self.action)
@@ -132,11 +194,23 @@ class USGSDEMTileFinderPlugin:
             self.dock = None
         self._remove_tile_layer()
 
+    def _deactivate_map_tool(self):
+        try:
+            if self.map_tool and self.canvas.mapTool() == self.map_tool:
+                if self.previous_map_tool and self.previous_map_tool != self.map_tool:
+                    self.canvas.setMapTool(self.previous_map_tool)
+                else:
+                    self.canvas.unsetMapTool(self.map_tool)
+        except Exception as exc:
+            QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+
     def show_dock(self):
         if self.dock is None:
             self.dock = FinderDock(self.iface.mainWindow())
             self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
 
+            self.dock.locate_btn.clicked.connect(self.locate_by_address_or_coord)
+            self.dock.locate_edit.returnPressed.connect(self.locate_by_address_or_coord)
             self.dock.pick_btn.clicked.connect(self.activate_pick_point)
             self.dock.extent_btn.clicked.connect(self.use_canvas_extent)
             self.dock.layer_btn.clicked.connect(self.use_active_layer_extent)
@@ -147,17 +221,24 @@ class USGSDEMTileFinderPlugin:
             self.dock.open_btn.clicked.connect(self.open_selected_product)
             self.dock.download_btn.clicked.connect(self.download_checked)
             self.dock.clear_btn.clicked.connect(self.clear_results)
+            self.dock.sel_req_btn.clicked.connect(self.select_required_tiles)
+            self.dock.sel_miss_btn.clicked.connect(self.select_missing_tiles)
+            self.dock.sel_all_btn.clicked.connect(self.select_all_tiles)
+            self.dock.sel_none_btn.clicked.connect(self.uncheck_all_tiles)
             self.dock.table.itemSelectionChanged.connect(self.update_details)
+            self.dock.table.cellDoubleClicked.connect(self._on_table_double_clicked)
+            self.dock.version_combo.currentIndexChanged.connect(self._on_version_override_changed)
             self.dock.lang_combo.currentIndexChanged.connect(self._on_language_changed)
             self.dock.cancel_download_btn.clicked.connect(self.cancel_all_downloads)
             self.dock.change_cache_btn.clicked.connect(self.choose_cache_directory)
-            self.dock.clean_partial_btn.clicked.connect(self.clean_incomplete_files)
+            self.dock.clean_partial_btn.clicked.connect(lambda: self.clean_incomplete_files(silent=False))
             self.dock.refresh_local_btn.clicked.connect(self.refresh_local_status)
             self.dock.import_required_btn.clicked.connect(self.import_required_local_dems)
             self.dock.import_checked_btn.clicked.connect(self.import_checked_local_dems)
             self.dock.set_language(self.lang)
             self._ensure_cache_dir()
             self.dock.cache_path_edit.setText(self.cache_dir)
+            # Only clean stale .part files on startup; never auto-delete user .tif files silently.
             self.clean_incomplete_files(silent=True)
 
             self.dock.setFloating(False)
@@ -167,6 +248,16 @@ class USGSDEMTileFinderPlugin:
         self.dock.raise_()
 
     # ---------------- Language ----------------
+
+    def _t(self, zh, en, es="", fr=""):
+        """4-language selector: Spanish/French fall back to English (never Chinese)."""
+        if self.lang == "zh":
+            return zh
+        if self.lang == "es":
+            return es or en
+        if self.lang == "fr":
+            return fr or en
+        return en
 
     def _on_language_changed(self, _idx=0):
         if not self.dock:
@@ -216,7 +307,7 @@ class USGSDEMTileFinderPlugin:
                 "queried": "Queried",
                 "api_failed": "API failed",
                 "versions": "Available versions",
-                "recommended": "★ Recommended",
+                "recommended": "★ Selected",
                 "full_name": "Full name",
                 "published": "Published",
                 "updated": "Updated",
@@ -245,7 +336,7 @@ class USGSDEMTileFinderPlugin:
                 "queried": "已查询",
                 "api_failed": "API查询失败",
                 "versions": "可用版本",
-                "recommended": "★ 推荐",
+                "recommended": "★ 当前选用",
                 "full_name": "完整名称",
                 "published": "发布",
                 "updated": "更新",
@@ -274,7 +365,7 @@ class USGSDEMTileFinderPlugin:
                 "queried": "Consultado",
                 "api_failed": "Fallo API",
                 "versions": "Versiones disponibles",
-                "recommended": "★ Recomendado",
+                "recommended": "★ Seleccionado",
                 "full_name": "Nombre completo",
                 "published": "Publicado",
                 "updated": "Actualizado",
@@ -303,7 +394,7 @@ class USGSDEMTileFinderPlugin:
                 "queried": "Interrogé",
                 "api_failed": "Échec API",
                 "versions": "Versions disponibles",
-                "recommended": "★ Recommandé",
+                "recommended": "★ Sélectionné",
                 "full_name": "Nom complet",
                 "published": "Publié",
                 "updated": "Mis à jour",
@@ -320,17 +411,16 @@ class USGSDEMTileFinderPlugin:
 
     def _mode_label(self, mode=None):
         m = mode or self.active_mode
-        if self.lang == "en":
-            return {
-                MODE_USGS_1M: "USGS 1m DEM (10km UTM)",
-                MODE_USGS_10M: "USGS 10m DEM (1/3 arc-sec, 1°×1°)",
-                MODE_USGS_30M: "USGS 30m DEM (1 arc-sec, 1°×1°)",
-            }.get(m, m)
         return {
             MODE_USGS_1M: "USGS 1m DEM (10km UTM)",
             MODE_USGS_10M: "USGS 10m DEM (1/3 arc-sec, 1°×1°)",
             MODE_USGS_30M: "USGS 30m DEM (1 arc-sec, 1°×1°)",
         }.get(m, m)
+
+    def _grid_crs_label(self):
+        if self.active_mode == MODE_USGS_1M:
+            return f"UTM Zone {self.utm_zone}"
+        return "WGS84 1°×1°"
 
     def _dataset_for_mode(self, mode=None):
         m = mode or self.active_mode
@@ -377,38 +467,36 @@ class USGSDEMTileFinderPlugin:
         if not self.dock or not self.display_tiles:
             return
         mode_desc = self._mode_label()
+        crs_desc = self._grid_crs_label()
         if self.recommendations:
             available = sum(1 for t in self.display_tiles if self.products_by_tile.get(t))
             req_available = sum(1 for t in self.required_tiles if self.products_by_tile.get(t))
             project_label = self._winning_project_label()
-            if self.lang == "en":
-                text = (
-                    f"[{mode_desc}] UTM Zone {self.utm_zone}: {len(self.required_tiles)} required tile(s), "
-                    f"{len(self.display_tiles)} shown. USGS matched {available}/{len(self.display_tiles)} tiles; "
-                    f"required tiles with data: {req_available}/{len(self.required_tiles)}."
+            text = self._t(
+                f"【{mode_desc}】{crs_desc}：所需 {len(self.required_tiles)} 块，当前显示 {len(self.display_tiles)} 块。"
+                f"USGS 匹配 {available}/{len(self.display_tiles)} 块；所需有数据 {req_available}/{len(self.required_tiles)}。",
+                f"[{mode_desc}] {crs_desc}: {len(self.required_tiles)} required tile(s), {len(self.display_tiles)} shown. "
+                f"USGS matched {available}/{len(self.display_tiles)}; required with data: {req_available}/{len(self.required_tiles)}.",
+                f"[{mode_desc}] {crs_desc}: {len(self.required_tiles)} requerida(s), {len(self.display_tiles)} mostradas. "
+                f"USGS: {available}/{len(self.display_tiles)}; requeridas con datos: {req_available}/{len(self.required_tiles)}.",
+                f"[{mode_desc}] {crs_desc} : {len(self.required_tiles)} requise(s), {len(self.display_tiles)} affichées. "
+                f"USGS : {available}/{len(self.display_tiles)} ; requises avec données : {req_available}/{len(self.required_tiles)}.",
+            )
+            if project_label:
+                text += self._t(
+                    f" 推荐项目组合：{project_label}。",
+                    f" Recommended collection: {project_label}.",
+                    f" Colección recomendada: {project_label}.",
+                    f" Collection recommandée : {project_label}.",
                 )
-                if project_label:
-                    text += f" Recommended collection: {project_label}."
-            else:
-                text = (
-                    f"【{mode_desc}】UTM Zone {self.utm_zone}：所需 {len(self.required_tiles)} 块，"
-                    f"当前显示 {len(self.display_tiles)} 块。USGS 匹配 {available}/{len(self.display_tiles)} 块；"
-                    f"所需瓦片有数据 {req_available}/{len(self.required_tiles)}。"
-                )
-                if project_label:
-                    text += f" 推荐项目组合：{project_label}。"
         else:
             req = ", ".join(tile_name(t[0], t[1], self.active_mode) for t in sorted(self.required_tiles))
-            if self.lang == "en":
-                text = (
-                    f"[{mode_desc}] UTM Zone {self.utm_zone}: {len(self.required_tiles)} required tile(s), "
-                    f"{len(self.display_tiles)} shown. Required: {req}"
-                )
-            else:
-                text = (
-                    f"【{mode_desc}】UTM Zone {self.utm_zone}：所需 {len(self.required_tiles)} 块，"
-                    f"当前显示 {len(self.display_tiles)} 块。所需：{req}"
-                )
+            text = self._t(
+                f"【{mode_desc}】{crs_desc}：所需 {len(self.required_tiles)} 块，当前显示 {len(self.display_tiles)} 块。所需：{req}",
+                f"[{mode_desc}] {crs_desc}: {len(self.required_tiles)} required tile(s), {len(self.display_tiles)} shown. Required: {req}",
+                f"[{mode_desc}] {crs_desc}: {len(self.required_tiles)} requerida(s), {len(self.display_tiles)} mostradas. Requeridas: {req}",
+                f"[{mode_desc}] {crs_desc} : {len(self.required_tiles)} requise(s), {len(self.display_tiles)} affichées. Requises : {req}",
+            )
         self.dock.set_status(text)
 
     # ---------------- Source mode & input selection ----------------
@@ -431,16 +519,105 @@ class USGSDEMTileFinderPlugin:
         elif self._last_input_kind == "geom" and self._last_geom and self._last_geom_crs:
             self._build_tiles_from_geometry(self._last_geom, self._last_geom_crs)
 
+    def locate_by_address_or_coord(self):
+        """Locate DEM tiles from either a 'lat, lon' coordinate pair or a US address/city/ZIP."""
+        if not self.dock:
+            return
+        query = self.dock.locate_edit.text().strip()
+        if not query:
+            self._warn(self._t(
+                "请输入美国地址、城市/邮编或经纬度（例如 33.4484, -112.0740）。",
+                "Enter a US address, city/ZIP, or coordinates (e.g. 33.4484, -112.0740).",
+                "Ingrese una dirección de EE. UU., ciudad/CP o coordenadas (ej. 33.4484, -112.0740).",
+                "Saisissez une adresse US, ville/CP ou coordonnées (ex. 33.4484, -112.0740).",
+            ))
+            return
+
+        parsed = parse_latlon_input(query)
+        matched_label = query
+        if parsed is not None:
+            lon, lat = parsed
+        else:
+            lon, lat, matched_label = self._geocode_us_query(query)
+            if lon is None or lat is None:
+                return
+
+        self._zoom_to_result = True
+        self._last_input_kind = "point"
+        self._last_wgs84_lonlat = (lon, lat)
+        self._auto_fallback_stage = 0
+        self.dock.set_status(self._t(
+            f"已定位：{matched_label} ({lat:.5f}, {lon:.5f})",
+            f"Located: {matched_label} ({lat:.5f}, {lon:.5f})",
+            f"Ubicado: {matched_label} ({lat:.5f}, {lon:.5f})",
+            f"Localisé : {matched_label} ({lat:.5f}, {lon:.5f})",
+        ))
+        self._build_tiles_from_wgs84_point(lon, lat)
+
+    def _geocode_us_query(self, query):
+        url = QUrl(ARCGIS_GEOCODER_URL)
+        q = QUrlQuery()
+        q.addQueryItem("SingleLine", query)
+        q.addQueryItem("countryCode", "USA")
+        q.addQueryItem("maxLocations", "1")
+        q.addQueryItem("f", "json")
+        url.setQuery(q)
+
+        request = QNetworkRequest(url)
+        request.setRawHeader(b"User-Agent", f"QGIS-USGS-DEM-Tile-Finder/{PLUGIN_VERSION}".encode("utf-8"))
+        self.dock.set_status(self._t(
+            f"正在地理编码：{query}…",
+            f"Geocoding: {query}…",
+            f"Geocodificando: {query}…",
+            f"Géocodage : {query}…",
+        ))
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            reply = QgsNetworkAccessManager.blockingGet(request, "", True)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if reply.error() != QNetworkReply.NetworkError.NoError:
+            self._warn(self._t(
+                f"地址定位失败：{reply.errorString()}",
+                f"Address geocoding failed: {reply.errorString()}",
+            ))
+            return None, None, ""
+        try:
+            data = json.loads(bytes(reply.content()).decode("utf-8", errors="replace"))
+        except Exception as exc:
+            self._warn(self._t(f"地理编码响应解析失败：{exc}", f"Failed to parse geocode response: {exc}"))
+            return None, None, ""
+
+        cands = data.get("candidates") or []
+        if not cands:
+            self._warn(self._t(
+                f"未找到匹配的美国位置：{query}",
+                f"No matching US location found for: {query}",
+                f"No se encontró ninguna ubicación en EE. UU. para: {query}",
+                f"Aucun lieu américain trouvé pour : {query}",
+            ))
+            return None, None, ""
+        top = cands[0]
+        loc = top.get("location") or {}
+        if loc.get("x") is None or loc.get("y") is None:
+            return None, None, ""
+        return float(loc["x"]), float(loc["y"]), top.get("address") or query
+
     def activate_pick_point(self):
         self._zoom_to_result = False
-        self.previous_map_tool = self.canvas.mapTool()
-        self.map_tool = QgsMapToolEmitPoint(self.canvas)
-        self.map_tool.canvasClicked.connect(self._point_clicked)
+        if self.map_tool is None:
+            self.map_tool = QgsMapToolEmitPoint(self.canvas)
+            self.map_tool.canvasClicked.connect(self._point_clicked)
+        current_tool = self.canvas.mapTool()
+        if current_tool != self.map_tool:
+            self.previous_map_tool = current_tool
         self.canvas.setMapTool(self.map_tool)
-        msg = (
-            "Click a location on the map. Its DEM tile will be used as the center."
-            if self.lang == "en"
-            else "请在地图上单击一个位置。该位置所在 Tile 将作为中心。"
+        msg = self._t(
+            "请在地图上左键单击一个位置（右键取消）。该位置所在 Tile 将作为中心。",
+            "Left-click a location on the map (right-click to cancel). Its DEM tile will be the center.",
+            "Haga clic izquierdo en el mapa (clic derecho para cancelar).",
+            "Cliquez gauche sur la carte (clic droit pour annuler).",
         )
         self.dock.set_status(msg)
         self.iface.messageBar().pushMessage(
@@ -451,12 +628,28 @@ class USGSDEMTileFinderPlugin:
         )
 
     def _point_clicked(self, point, button):
+        if button == Qt.MouseButton.RightButton:
+            self._deactivate_map_tool()
+            if self.dock:
+                self.dock.set_status(self._t(
+                    "已取消地图点击拾取。",
+                    "Map point picking canceled.",
+                    "Selección de punto cancelada.",
+                    "Sélection de point annulée.",
+                ))
+            return
         if button != Qt.MouseButton.LeftButton:
             return
         try:
+            canvas_crs = self.canvas.mapSettings().destinationCrs()
+            if not canvas_crs.isValid():
+                raise ValueError(self._t(
+                    "当前工程坐标系无效，请先加载底图或设置有效坐标系。",
+                    "Current project CRS is invalid. Load a basemap or set a valid CRS first.",
+                ))
             wgs84_point = self._transform_point(
                 point,
-                self.canvas.mapSettings().destinationCrs(),
+                canvas_crs,
                 QgsCoordinateReferenceSystem("EPSG:4326"),
             )
             lon, lat = wgs84_point.x(), wgs84_point.y()
@@ -467,8 +660,7 @@ class USGSDEMTileFinderPlugin:
         except Exception as exc:
             self._error(str(exc))
         finally:
-            if self.previous_map_tool:
-                self.canvas.setMapTool(self.previous_map_tool)
+            self._deactivate_map_tool()
 
     def _build_tiles_from_wgs84_point(self, lon, lat, forced_mode=None):
         self.active_mode = self._resolve_mode(forced_mode=forced_mode)
@@ -491,7 +683,10 @@ class USGSDEMTileFinderPlugin:
             }
         else:
             if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
-                raise ValueError("无法从当前坐标确定有效经纬度。")
+                raise ValueError(self._t(
+                    "无法从当前坐标确定有效经纬度。",
+                    "Cannot determine valid geographic coordinates.",
+                ))
             self.utm_zone = self._utm_zone_for_lon(lon)
             self.utm_crs = QgsCoordinateReferenceSystem("EPSG:4326")
             ix, iy = deg_tile_index(lon, lat)
@@ -509,6 +704,11 @@ class USGSDEMTileFinderPlugin:
         basemap_name = "Esri World Imagery (Satellite)"
         for lyr in QgsProject.instance().mapLayers().values():
             if lyr.name() == basemap_name:
+                if self.dock:
+                    self.dock.set_status(self._t(
+                        "卫星底图已在当前工程中。",
+                        "Satellite basemap is already in the project.",
+                    ))
                 return
         uri = (
             "type=xyz&url=https://server.arcgisonline.com/ArcGIS/rest/services/"
@@ -520,44 +720,77 @@ class USGSDEMTileFinderPlugin:
             QgsProject.instance().layerTreeRoot().insertLayer(-1, layer)
             self.canvas.refresh()
             if self.dock:
-                self.dock.set_status(
-                    "Added Esri World Imagery satellite basemap."
-                    if self.lang == "en"
-                    else "已在底层加载 Esri World Imagery 高清卫星底图。"
-                )
+                self.dock.set_status(self._t(
+                    "已在底层加载 Esri World Imagery 高清卫星底图。",
+                    "Added Esri World Imagery satellite basemap.",
+                    "Mapa base satelital Esri World Imagery añadido.",
+                    "Fond satellite Esri World Imagery ajouté.",
+                ))
+
+    def _find_target_vector_layer(self):
+        tile_layer = QgsProject.instance().mapLayer(self.tile_layer_id) if self.tile_layer_id else None
+
+        def _usable(lyr):
+            if lyr is None or lyr == tile_layer or not isinstance(lyr, QgsVectorLayer):
+                return False
+            if not lyr.isValid():
+                return False
+            if lyr.geometryType() == QgsWkbTypes.GeometryType.NullGeometry:
+                return False
+            return True
+
+        active = self.iface.activeLayer()
+        if _usable(active):
+            return active
+        if self._last_clip_layer_id:
+            saved = QgsProject.instance().mapLayer(self._last_clip_layer_id)
+            if _usable(saved):
+                return saved
+        for lyr in reversed(list(QgsProject.instance().mapLayers().values())):
+            if _usable(lyr):
+                return lyr
+        return None
 
     def use_active_layer_extent(self):
         self._zoom_to_result = True
-        target = self.iface.activeLayer()
-        tile_layer = QgsProject.instance().mapLayer(self.tile_layer_id) if self.tile_layer_id else None
-        if target is None or target == tile_layer or not isinstance(target, QgsVectorLayer):
-            # Look for the most recently added Parcel or polygon vector layer in the project
-            target = None
-            for lyr in reversed(list(QgsProject.instance().mapLayers().values())):
-                if lyr == tile_layer or not isinstance(lyr, QgsVectorLayer) or not lyr.isValid():
-                    continue
-                target = lyr
-                break
-
-        if target is None or not target.isValid():
-            self._warn(
-                "Please load or select a Parcel / vector layer first."
-                if self.lang == "en"
-                else "请先加载或选择一个 Parcel 地块/矢量图层。"
-            )
+        target = self._find_target_vector_layer()
+        if target is None:
+            self._warn(self._t(
+                "请先加载或选择一个带有空间几何的 Parcel 地块/矢量图层。",
+                "Please load or select a spatial Parcel / vector layer first.",
+                "Cargue o seleccione primero una capa vectorial o de parcela.",
+                "Veuillez d'abord charger ou sélectionner une couche vectorielle ou de parcelle.",
+            ))
             return
 
+        self._last_clip_layer_id = target.id()
         rect = target.boundingBoxOfSelected() if target.selectedFeatureCount() > 0 else target.extent()
+        if rect.isNull():
+            self._warn(self._t(
+                "所选图层没有有效空间范围。",
+                "The selected layer has no valid spatial extent.",
+            ))
+            return
+
+        src_crs = target.crs()
+        if not src_crs.isValid():
+            self._warn(self._t(
+                "所选图层缺少有效的坐标系 (CRS)。",
+                "The selected layer has no valid CRS.",
+            ))
+            return
+
+        # Handle single-point layers or single selected point features (width==0 and height==0).
         if rect.isEmpty():
-            self._warn(
-                "The selected layer has an empty extent."
-                if self.lang == "en"
-                else "所选图层范围为空。"
-            )
+            center = rect.center()
+            wgs_pt = self._transform_point(center, src_crs, QgsCoordinateReferenceSystem("EPSG:4326"))
+            self._last_input_kind = "point"
+            self._last_wgs84_lonlat = (wgs_pt.x(), wgs_pt.y())
+            self._auto_fallback_stage = 0
+            self._build_tiles_from_wgs84_point(wgs_pt.x(), wgs_pt.y())
             return
 
         geom = QgsGeometry.fromRect(rect)
-        src_crs = target.crs()
         self._last_input_kind = "geom"
         self._last_geom = QgsGeometry(geom)
         self._last_geom_crs = src_crs
@@ -567,8 +800,25 @@ class USGSDEMTileFinderPlugin:
     def use_canvas_extent(self):
         self._zoom_to_result = False
         rect = self.canvas.extent()
-        geom = QgsGeometry.fromRect(rect)
+        if rect.isNull() or rect.isEmpty() or (
+            abs(rect.xMinimum()) < 1e-9
+            and abs(rect.xMaximum()) < 1e-9
+            and abs(rect.yMinimum()) < 1e-9
+            and abs(rect.yMaximum()) < 1e-9
+        ):
+            self._warn(self._t(
+                "当前地图画布为空，请先加载底图/图层，或使用上方“地址/经纬度”快捷定位。",
+                "Map canvas extent is empty. Load a basemap/layer first, or use the Address/Lat,Lon locator above.",
+            ))
+            return
         src_crs = self.canvas.mapSettings().destinationCrs()
+        if not src_crs.isValid():
+            self._warn(self._t(
+                "当前工程坐标系无效。",
+                "Current project CRS is invalid.",
+            ))
+            return
+        geom = QgsGeometry.fromRect(rect)
         self._last_input_kind = "geom"
         self._last_geom = QgsGeometry(geom)
         self._last_geom_crs = src_crs
@@ -596,7 +846,10 @@ class USGSDEMTileFinderPlugin:
                 if len(zones) > 1:
                     self.iface.messageBar().pushMessage(
                         "USGS DEM Tile Finder",
-                        "提示：区域跨越多个 UTM Zone（如亚利桑那州 Zone 11 / Zone 12 交界）。当前 1m 模式按中心所在分带计算；大范围分析可切换为 10m / 30m (1°×1°) 模式。",
+                        self._t(
+                            "提示：区域跨越多个 UTM Zone。当前 1m 模式按中心所在分带计算；大范围分析可切换为 10m / 30m (1°×1°) 模式。",
+                            "Note: Area spans multiple UTM zones. 1m mode uses the center zone; switch to 10m/30m (1°×1°) for wide areas.",
+                        ),
                         level=Qgis.MessageLevel.Warning,
                         duration=10,
                     )
@@ -612,10 +865,10 @@ class USGSDEMTileFinderPlugin:
 
                 candidate_count = max(0, maxx - minx + 1) * max(0, maxy - miny + 1)
                 if candidate_count > 400:
-                    self._warn(
-                        f"当前范围涉及约 {candidate_count} 个 10 km 候选瓦片，范围过大。"
-                        "请缩小地图范围，或在数据精度中切换为 USGS 10m / 30m (1°×1°) 模式。"
-                    )
+                    self._warn(self._t(
+                        f"当前范围涉及约 {candidate_count} 个 10 km 候选瓦片，范围过大。请缩小地图范围，或切换为 USGS 10m / 30m (1°×1°) 模式。",
+                        f"Area covers ~{candidate_count} 10km tiles (too large for 1m grid). Zoom in or switch to USGS 10m / 30m (1°×1°) mode.",
+                    ))
                     return
 
                 required = set()
@@ -627,7 +880,7 @@ class USGSDEMTileFinderPlugin:
                             required.add((ix, iy))
 
                 if not required:
-                    self._warn("没有计算出相交的 DEM Tile。")
+                    self._warn(self._t("没有计算出相交的 DEM Tile。", "No intersecting DEM tiles were found."))
                     return
 
                 center_utm = geom_utm.centroid().asPoint()
@@ -643,7 +896,10 @@ class USGSDEMTileFinderPlugin:
                     for y in range(min(ry) - r, max(ry) + r + 1)
                 }
                 if len(self.display_tiles) > 400:
-                    self._warn("加上周边范围后超过 400 个瓦片，请减小“额外显示周边 DEM”圈数。")
+                    self._warn(self._t(
+                        "加上周边范围后超过 400 个瓦片，请减小“周边参考圈数”。",
+                        "Over 400 tiles with neighbor rings. Reduce extra neighbor rings or zoom in.",
+                    ))
                     return
             else:
                 self.utm_zone = self._utm_zone_for_lon(c.x())
@@ -657,10 +913,10 @@ class USGSDEMTileFinderPlugin:
 
                 candidate_count = max(0, maxx - minx + 1) * max(0, maxy - miny + 1)
                 if candidate_count > 144:
-                    self._warn(
-                        f"当前范围涉及约 {candidate_count} 个 1°×1° 候选瓦片（范围过大）。"
-                        "请适当放大地图后再查询。"
-                    )
+                    self._warn(self._t(
+                        f"当前范围涉及约 {candidate_count} 个 1°×1° 候选瓦片（范围过大），请适当放大地图后再查询。",
+                        f"Area covers ~{candidate_count} 1°×1° tiles (too large). Zoom in before querying.",
+                    ))
                     return
 
                 required = set()
@@ -672,7 +928,7 @@ class USGSDEMTileFinderPlugin:
                             required.add((ix, iy))
 
                 if not required:
-                    self._warn("没有计算出相交的 1°×1° DEM Tile。")
+                    self._warn(self._t("没有计算出相交的 1°×1° DEM Tile。", "No intersecting 1°×1° DEM tiles were found."))
                     return
 
                 self.anchor_tile = deg_tile_index(c.x(), c.y())
@@ -687,7 +943,10 @@ class USGSDEMTileFinderPlugin:
                     for y in range(max(-90, min(ry) - r), min(89, max(ry) + r) + 1)
                 }
                 if len(self.display_tiles) > 196:
-                    self._warn("加上周边范围后超过 196 个 1°×1° 瓦片，请减小周边圈数或放大地图。")
+                    self._warn(self._t(
+                        "加上周边范围后超过 196 个 1°×1° 瓦片，请减小周边圈数或放大地图。",
+                        "Over 196 1°×1° tiles with neighbor rings. Reduce rings or zoom in.",
+                    ))
                     return
 
             self._after_tiles_built()
@@ -701,13 +960,13 @@ class USGSDEMTileFinderPlugin:
 
     def _setup_utm_from_lonlat(self, lon, lat):
         if not (-180 <= lon <= 180 and -90 <= lat <= 90):
-            raise ValueError("无法从当前坐标确定经纬度。")
+            raise ValueError(self._t("无法从当前坐标确定经纬度。", "Invalid geographic coordinates."))
         zone = self._utm_zone_for_lon(lon)
         epsg = 32600 + zone if lat >= 0 else 32700 + zone
         self.utm_zone = zone
         self.utm_crs = QgsCoordinateReferenceSystem(f"EPSG:{epsg}")
         if not self.utm_crs.isValid():
-            raise ValueError(f"无法建立 UTM Zone {zone} 坐标系。")
+            raise ValueError(f"Failed to construct UTM Zone {zone} CRS (EPSG:{epsg}).")
 
     def _transform_point(self, point, src, dst):
         if src == dst:
@@ -731,7 +990,7 @@ class USGSDEMTileFinderPlugin:
 
     def query_usgs(self):
         if not self.display_tiles or not self.utm_crs:
-            self._warn("请先选择区域并生成 DEM Tile。")
+            self._warn(self._t("请先选择区域并生成 DEM Tile。", "Select an area first to build DEM tiles."))
             return
 
         dataset = self._dataset_for_mode()
@@ -749,13 +1008,14 @@ class USGSDEMTileFinderPlugin:
             q.addQueryItem("max", "1000")
             url.setQuery(q)
 
-            self.dock.set_status(
-                f"Querying {self._mode_label()}…"
-                if self.lang == "en"
-                else f"正在查询 {self._mode_label()}…"
-            )
+            self.dock.set_status(self._t(
+                f"正在查询 {self._mode_label()}…",
+                f"Querying {self._mode_label()}…",
+                f"Consultando {self._mode_label()}…",
+                f"Requête {self._mode_label()}…",
+            ))
             request = QNetworkRequest(url)
-            request.setRawHeader(b"User-Agent", b"QGIS-USGS-DEM-Tile-Finder/0.4.2")
+            request.setRawHeader(b"User-Agent", f"QGIS-USGS-DEM-Tile-Finder/{PLUGIN_VERSION}".encode("utf-8"))
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 reply = QgsNetworkAccessManager.blockingGet(request, "", True)
@@ -763,14 +1023,15 @@ class USGSDEMTileFinderPlugin:
                 QApplication.restoreOverrideCursor()
 
             if reply.error() != QNetworkReply.NetworkError.NoError:
-                msg = reply.errorString() or "未知网络错误"
+                msg = reply.errorString() or "Unknown network error"
                 self.scan_local_cache(auto_import=False)
                 self._update_tile_layer_attributes()
                 self._populate_table(query_state=self._tr("api_failed"))
-                self.dock.set_status(
-                    "瓦片网格已生成，但 USGS API 查询失败。可稍后点击“重新查询 USGS”。"
-                )
-                self._warn(f"USGS TNMAccess 查询失败：{msg}")
+                self.dock.set_status(self._t(
+                    "瓦片网格已生成，但 USGS API 查询失败。可稍后点击“重新查询 USGS”。",
+                    "Tile grid built, but the USGS API query failed. Click 'Re-query USGS' to retry.",
+                ))
+                self._warn(self._t(f"USGS TNMAccess 查询失败：{msg}", f"USGS TNMAccess query failed: {msg}"))
                 return
 
             content = bytes(reply.content()).decode("utf-8", errors="replace")
@@ -789,8 +1050,7 @@ class USGSDEMTileFinderPlugin:
                 self.products_by_tile, self.required_tiles
             )
 
-            # In Auto mode, if the area has 0 required tiles covered by 1m DEM,
-            # automatically fall back to 10m (1/3 arc-sec), and if still 0, to 30m (1 arc-sec).
+            # In Auto mode, fall back 1m -> 10m -> 30m if required tiles have zero coverage.
             req_matched = sum(1 for t in self.required_tiles if self.products_by_tile.get(t))
             if (
                 self.dock
@@ -798,21 +1058,24 @@ class USGSDEMTileFinderPlugin:
                 and req_matched == 0
             ):
                 next_mode = None
+                fallback_msg = ""
                 if self.active_mode == MODE_USGS_1M and self._auto_fallback_stage < 1:
                     self._auto_fallback_stage = 1
                     next_mode = MODE_USGS_10M
-                    fallback_msg = (
-                        "No USGS 1m DEM covers this area; automatically switched to USGS 10m (1/3 arc-sec) DEM."
-                        if self.lang == "en"
-                        else "当前区域暂无 USGS 1m DEM 覆盖，已自动切换为全美无缝覆盖的 USGS 10m (1/3 arc-sec) DEM。"
+                    fallback_msg = self._t(
+                        "当前区域暂无 USGS 1m DEM 覆盖，已自动切换为全美无缝覆盖的 USGS 10m (1/3 arc-sec) DEM。",
+                        "No USGS 1m DEM covers this area; automatically switched to USGS 10m (1/3 arc-sec) DEM.",
+                        "Sin cobertura USGS 1m; cambiado automáticamente a USGS 10m (1/3 arc-sec).",
+                        "Aucune couverture USGS 1m ; bascule auto vers USGS 10m (1/3 arc-sec).",
                     )
                 elif self.active_mode == MODE_USGS_10M and self._auto_fallback_stage < 2:
                     self._auto_fallback_stage = 2
                     next_mode = MODE_USGS_30M
-                    fallback_msg = (
-                        "No USGS 10m DEM covers this area; automatically switched to USGS 30m (1 arc-sec) DEM."
-                        if self.lang == "en"
-                        else "当前区域暂无 USGS 10m DEM 覆盖，已自动切换为 USGS 30m (1 arc-sec) DEM。"
+                    fallback_msg = self._t(
+                        "当前区域暂无 USGS 10m DEM 覆盖，已自动切换为 USGS 30m (1 arc-sec) DEM。",
+                        "No USGS 10m DEM covers this area; automatically switched to USGS 30m (1 arc-sec) DEM.",
+                        "Sin cobertura USGS 10m; cambiado automáticamente a USGS 30m (1 arc-sec).",
+                        "Aucune couverture USGS 10m ; bascule auto vers USGS 30m (1 arc-sec).",
                     )
 
                 if next_mode:
@@ -843,7 +1106,7 @@ class USGSDEMTileFinderPlugin:
             self._refresh_summary_status()
         except Exception as exc:
             self._populate_table(query_state=self._tr("api_failed"))
-            self._error(f"USGS 查询或解析失败：{exc}")
+            self._error(self._t(f"USGS 查询或解析失败：{exc}", f"USGS query/parse error: {exc}"))
 
     def _display_bbox_wgs84(self):
         xs = [x for x, _ in self.display_tiles]
@@ -883,15 +1146,15 @@ class USGSDEMTileFinderPlugin:
         )
         pr = layer.dataProvider()
         pr.addAttributes([
-            QgsField("tile", QVariant.String),
-            QgsField("relation", QVariant.String),
-            QgsField("kind", QVariant.String),
-            QgsField("display", QVariant.String),
-            QgsField("versions", QVariant.Int),
-            QgsField("recommended", QVariant.String),
-            QgsField("project", QVariant.String),
-            QgsField("status", QVariant.String),
-            QgsField("label", QVariant.String),
+            _make_qgs_field("tile"),
+            _make_qgs_field("relation"),
+            _make_qgs_field("kind"),
+            _make_qgs_field("display"),
+            _make_qgs_field("versions", is_int=True),
+            _make_qgs_field("recommended"),
+            _make_qgs_field("project"),
+            _make_qgs_field("status"),
+            _make_qgs_field("label"),
         ])
         layer.updateFields()
 
@@ -908,7 +1171,7 @@ class USGSDEMTileFinderPlugin:
             f.setAttributes([
                 tn, rel_local, kind, display, 0, "", "",
                 self._tr("not_queried"),
-                f"{tn}\n{rel_local}\n{kind_local}"
+                f"{tn}\n{rel_local}\n{kind_local}",
             ])
             feats.append(f)
 
@@ -942,12 +1205,12 @@ class USGSDEMTileFinderPlugin:
                 QgsRendererCategory(
                     "required_local",
                     required_local_symbol,
-                    "必须下载 · 已下载" if self.lang != "en" else "Required · Local",
+                    self._t("必须下载 · 已下载", "Required · Local", "Requerido · Local", "Requis · Local"),
                 ),
                 QgsRendererCategory(
                     "neighbor_local",
                     neighbor_local_symbol,
-                    "周边参考 · 已下载" if self.lang != "en" else "Neighbor · Local",
+                    self._t("周边参考 · 已下载", "Neighbor · Local", "Vecino · Local", "Voisin · Local"),
                 ),
                 QgsRendererCategory(
                     "required_missing",
@@ -997,7 +1260,10 @@ class USGSDEMTileFinderPlugin:
     def zoom_to_tiles(self):
         layer = QgsProject.instance().mapLayer(self.tile_layer_id) if self.tile_layer_id else None
         if not layer:
-            self._warn("当前还没有 DEM 网格。请先进行点定位或当前范围查询。")
+            self._warn(self._t(
+                "当前还没有 DEM 网格。请先进行点定位、地址定位或范围查询。",
+                "No DEM grid exists yet. Pick a point, locate an address, or query extent first.",
+            ))
             return
 
         try:
@@ -1016,7 +1282,37 @@ class USGSDEMTileFinderPlugin:
             self.canvas.setExtent(rect)
             self.canvas.refresh()
         except Exception as exc:
-            self._error(f"缩放到 DEM 网格失败：{exc}")
+            self._error(self._t(f"缩放到 DEM 网格失败：{exc}", f"Failed to zoom to DEM grid: {exc}"))
+
+    def _on_table_double_clicked(self, row, _col):
+        if not self.dock or row < 0:
+            return
+        item = self.dock.table.item(row, 1)
+        tile = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not tile:
+            return
+        self.zoom_to_single_tile(tuple(tile))
+
+    def zoom_to_single_tile(self, tile):
+        layer = QgsProject.instance().mapLayer(self.tile_layer_id) if self.tile_layer_id else None
+        if not layer:
+            return
+        tn = tile_name(tile[0], tile[1], mode=self.active_mode)
+        matched_ids = [f.id() for f in layer.getFeatures() if f["tile"] == tn]
+        if matched_ids:
+            layer.selectByIds(matched_ids)
+        try:
+            xmin, ymin, xmax, ymax = tile_bounds(tile[0], tile[1], mode=self.active_mode)
+            rect = QgsRectangle(xmin, ymin, xmax, ymax)
+            canvas_crs = self.canvas.mapSettings().destinationCrs()
+            if layer.crs() != canvas_crs:
+                ct = QgsCoordinateTransform(layer.crs(), canvas_crs, QgsProject.instance())
+                rect = ct.transformBoundingBox(rect)
+            rect.scale(1.25)
+            self.canvas.setExtent(rect)
+            self.canvas.refresh()
+        except Exception as exc:
+            QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
 
     def _update_tile_layer_attributes(self):
         layer = QgsProject.instance().mapLayer(self.tile_layer_id) if self.tile_layer_id else None
@@ -1032,16 +1328,18 @@ class USGSDEMTileFinderPlugin:
 
         renderer = layer.renderer()
         if isinstance(renderer, QgsCategorizedSymbolRenderer):
-            cats = renderer.categories()
-            for cat in cats:
-                if cat.value() == "required_local":
-                    cat.setLabel("Required · Local" if self.lang == "en" else "必须下载 · 已下载")
-                elif cat.value() == "neighbor_local":
-                    cat.setLabel("Neighbor · Local" if self.lang == "en" else "周边参考 · 已下载")
-                elif cat.value() == "required_missing":
-                    cat.setLabel(self._tr("required"))
-                elif cat.value() == "neighbor_missing":
-                    cat.setLabel(self._tr("neighbor"))
+            label_map = {
+                "required_local": self._t("必须下载 · 已下载", "Required · Local", "Requerido · Local", "Requis · Local"),
+                "neighbor_local": self._t("周边参考 · 已下载", "Neighbor · Local", "Vecino · Local", "Voisin · Local"),
+                "required_missing": self._tr("required"),
+                "neighbor_missing": self._tr("neighbor"),
+            }
+            for i, cat in enumerate(renderer.categories()):
+                new_label = label_map.get(cat.value())
+                if new_label is not None:
+                    renderer.updateCategoryLabel(i, new_label)
+            if self.iface.layerTreeView():
+                self.iface.layerTreeView().refreshLayerSymbology(layer.id())
 
         changes = {}
         for f in layer.getFeatures():
@@ -1056,7 +1354,7 @@ class USGSDEMTileFinderPlugin:
             local_path = self.local_product_paths.get(tile)
             is_local = bool(local_path and os.path.exists(local_path))
             status = (
-                "Local / Ready" if self.lang == "en" else "本地已有 / 可用"
+                self._t("本地已有 / 可用", "Local / Ready", "Local / Listo", "Local / Prêt")
             ) if is_local else (
                 self._tr("available") if rec and rec.get("download_url") else (
                     self._tr("queried") if products else self._tr("not_queried")
@@ -1070,7 +1368,7 @@ class USGSDEMTileFinderPlugin:
 
             label_lines = [tn, rel_local, kind_local]
             if is_local:
-                label_lines.append("✓ Downloaded" if self.lang == "en" else "✓ 已下载")
+                label_lines.append(self._t("✓ 已下载", "✓ Downloaded", "✓ Descargado", "✓ Téléchargé"))
             if rec_tail:
                 label_lines.append(self._short(rec_tail, 30))
 
@@ -1092,21 +1390,77 @@ class USGSDEMTileFinderPlugin:
             QgsProject.instance().removeMapLayer(self.tile_layer_id)
             self.tile_layer_id = None
 
-    # ---------------- Table and details ----------------
+    # ---------------- Table, batch check & version override ----------------
 
-    def _populate_table(self, query_state="未查询"):
+    def select_required_tiles(self):
         if not self.dock:
             return
+        for row in range(self.dock.table.rowCount()):
+            item = self.dock.table.item(row, 0)
+            if not item:
+                continue
+            tile = tuple(item.data(Qt.ItemDataRole.UserRole))
+            rec = self.recommendations.get(tile)
+            has_data = bool(
+                (rec and rec.get("download_url"))
+                or (tile in self.local_product_paths)
+            )
+            item.setCheckState(
+                Qt.CheckState.Checked if (tile in self.required_tiles and has_data) else Qt.CheckState.Unchecked
+            )
+
+    def select_missing_tiles(self):
+        if not self.dock:
+            return
+        for row in range(self.dock.table.rowCount()):
+            item = self.dock.table.item(row, 0)
+            if not item:
+                continue
+            tile = tuple(item.data(Qt.ItemDataRole.UserRole))
+            rec = self.recommendations.get(tile)
+            is_local = bool(self.local_product_paths.get(tile) and os.path.exists(self.local_product_paths[tile]))
+            downloadable = bool(rec and rec.get("download_url"))
+            item.setCheckState(
+                Qt.CheckState.Checked
+                if (tile in self.required_tiles and downloadable and not is_local)
+                else Qt.CheckState.Unchecked
+            )
+
+    def select_all_tiles(self):
+        if not self.dock:
+            return
+        for row in range(self.dock.table.rowCount()):
+            item = self.dock.table.item(row, 0)
+            if item:
+                item.setCheckState(Qt.CheckState.Checked)
+
+    def uncheck_all_tiles(self):
+        if not self.dock:
+            return
+        for row in range(self.dock.table.rowCount()):
+            item = self.dock.table.item(row, 0)
+            if item:
+                item.setCheckState(Qt.CheckState.Unchecked)
+
+    def _populate_table(self, query_state=None):
+        if not self.dock:
+            return
+        if query_state is None:
+            query_state = self._tr("not_queried")
         table = self.dock.table
+        selected_tile = self._current_tile()
         table.setRowCount(0)
 
         ordered = sorted(
             self.display_tiles,
             key=lambda t: (0 if t in self.required_tiles else 1, -t[1], t[0]),
         )
+        select_row = 0
         for tile in ordered:
             row = table.rowCount()
             table.insertRow(row)
+            if selected_tile and tuple(tile) == tuple(selected_tile):
+                select_row = row
             ix, iy = tile
             products = self.products_by_tile.get(tile, [])
             rec = self.recommendations.get(tile)
@@ -1120,7 +1474,7 @@ class USGSDEMTileFinderPlugin:
             )
             check.setCheckState(
                 Qt.CheckState.Checked
-                if (tile in self.required_tiles and downloadable)
+                if (tile in self.required_tiles and (downloadable or tile in self.local_product_paths))
                 else Qt.CheckState.Unchecked
             )
             check.setData(Qt.ItemDataRole.UserRole, tile)
@@ -1128,7 +1482,7 @@ class USGSDEMTileFinderPlugin:
 
             local_path = self.local_product_paths.get(tile)
             if local_path:
-                status_text = "Local / Added" if self.lang == "en" else "本地已有 / 可用"
+                status_text = self._t("本地已有 / 可用", "Local / Ready", "Local / Listo", "Local / Prêt")
             else:
                 status_text = (
                     self._tr("available") if downloadable
@@ -1149,11 +1503,37 @@ class USGSDEMTileFinderPlugin:
                 table.setItem(row, col, item)
 
         if table.rowCount():
-            table.selectRow(0)
+            table.selectRow(select_row)
+            self.update_details()
         else:
             self.dock.details.clear()
+            self.dock.version_combo.blockSignals(True)
+            self.dock.version_combo.clear()
+            self.dock.version_combo.setEnabled(False)
+            self.dock.version_combo.blockSignals(False)
 
-    def update_details(self):
+    def _on_version_override_changed(self, idx):
+        if not self.dock or idx < 0:
+            return
+        tile = self._current_tile()
+        if not tile:
+            return
+        chosen = self.dock.version_combo.itemData(idx)
+        if not isinstance(chosen, dict):
+            return
+        self.recommendations[tile] = chosen
+        # Re-match local cache preference for the newly chosen historical version
+        self._refresh_preferred_local_for_tile(tile)
+        # Update table row directly without resetting check states
+        row = self.dock.table.currentRow()
+        if row >= 0:
+            proj_item = self.dock.table.item(row, 5)
+            if proj_item:
+                proj_item.setText(self._short(chosen.get("project_tail") or chosen.get("title", ""), 48))
+        self._update_tile_layer_attributes()
+        self.update_details(sync_combo=False)
+
+    def update_details(self, sync_combo=True):
         row = self.dock.table.currentRow() if self.dock else -1
         if row < 0:
             return
@@ -1164,47 +1544,66 @@ class USGSDEMTileFinderPlugin:
 
         tile = tuple(tile)
         products = self.products_by_tile.get(tile, [])
+        sorted_products = sorted(
+            products,
+            key=lambda x: (x.get("year", 0), x.get("date_score", 0)),
+            reverse=True,
+        )
         rec = self.recommendations.get(tile)
+
+        if sync_combo and self.dock:
+            combo = self.dock.version_combo
+            combo.blockSignals(True)
+            combo.clear()
+            selected_idx = 0
+            for idx, p in enumerate(sorted_products):
+                yr = p.get("year") or "—"
+                tail = p.get("project_tail") or p.get("title") or "Product"
+                combo.addItem(f"[{yr}] {self._short(tail, 56)}", p)
+                if rec is p or (rec and rec.get("title") == p.get("title")):
+                    selected_idx = idx
+            combo.setEnabled(len(sorted_products) > 1)
+            if sorted_products:
+                combo.setCurrentIndex(selected_idx)
+            combo.blockSignals(False)
+
         required = tile in self.required_tiles
         rel = self._relation_localized(tile[0], tile[1])
         grid_desc = "10,000 × 10,000 m" if self.active_mode == MODE_USGS_1M else "1° × 1° (WGS84)"
         html = [
             f"<b>{tile_name(tile[0], tile[1], mode=self.active_mode)}</b> &nbsp; | &nbsp; {rel} &nbsp; | &nbsp; "
             f"{self._tr('required') if required else self._tr('neighbor')}",
-            f"<br>{self._mode_label()} &nbsp; | &nbsp; {self._tr('utm_zone')}: {self.utm_zone} &nbsp; | &nbsp; {grid_desc}",
+            f"<br>{self._mode_label()} &nbsp; | &nbsp; {self._grid_crs_label()} &nbsp; | &nbsp; {grid_desc}",
         ]
         local_path = self.local_product_paths.get(tile)
         local_versions = self.local_files_by_tile.get(tile, [])
         if local_path:
-            local_label = "Local file" if self.lang == "en" else "本地文件"
-            local_count_label = "Local versions" if self.lang == "en" else "本地版本数"
+            local_label = self._t("本地文件", "Local file", "Archivo local", "Fichier local")
+            local_count_label = self._t("本地版本数", "Local versions", "Versiones locales", "Versions locales")
             html.append(
-                f"<p><b>{local_label}：</b>{self._html(local_path)}"
-                f"<br><b>{local_count_label}：</b>{len(local_versions)}</p>"
+                f"<p><b>{local_label}: </b>{self._html(local_path)}"
+                f"<br><b>{local_count_label}: </b>{len(local_versions)}</p>"
             )
 
-        if not products:
+        if not sorted_products:
             html.append(f"<p>{self._tr('no_product')}</p>")
         else:
-            html.append(f"<p>{self._tr('versions')}：<b>{len(products)}</b></p>")
-            for i, p in enumerate(
-                sorted(products, key=lambda x: (x.get("year", 0), x.get("date_score", 0)), reverse=True),
-                start=1,
-            ):
+            html.append(f"<p>{self._tr('versions')}: <b>{len(sorted_products)}</b></p>")
+            for i, p in enumerate(sorted_products, start=1):
                 star = self._tr("recommended") if rec is p or (rec and rec.get("title") == p.get("title")) else ""
                 size_bytes = self._expected_size_bytes(p)
                 size_line = (
-                    f"{self._tr('size_label')}：{self._format_bytes(size_bytes)}<br>"
+                    f"{self._tr('size_label')}: {self._format_bytes(size_bytes)}<br>"
                     if size_bytes > 0
                     else ""
                 )
                 html.append(
                     "<hr>"
                     f"<b>{i}. {self._html(p.get('project_tail') or p.get('title'))}</b> {star}<br>"
-                    f"{self._tr('full_name')}：{self._html(p.get('title'))}<br>"
+                    f"{self._tr('full_name')}: {self._html(p.get('title'))}<br>"
                     f"{size_line}"
-                    f"{self._tr('published')}：{self._html(p.get('published')) or '-'}<br>"
-                    f"{self._tr('updated')}：{self._html(p.get('updated')) or '-'}<br>"
+                    f"{self._tr('published')}: {self._html(p.get('published')) or '-'}<br>"
+                    f"{self._tr('updated')}: {self._html(p.get('updated')) or '-'}<br>"
                 )
                 if p.get("download_url"):
                     html.append(
@@ -1216,26 +1615,37 @@ class USGSDEMTileFinderPlugin:
                     )
         self.dock.details.setHtml("".join(html))
 
-    # ---------------- Open / download ----------------
+    # ---------------- Open / Queued Concurrent Download ----------------
 
     def open_selected_product(self):
         tile = self._current_tile()
         if not tile:
-            self._warn("请先在表格中选择一个瓦片。")
+            self._warn(self._t("请先在表格中选择一个瓦片。", "Select a tile in the table first."))
             return
         rec = self.recommendations.get(tile)
         if not rec:
-            self._warn("该瓦片当前没有推荐产品。")
+            self._warn(self._t("该瓦片当前没有可用产品。", "No USGS product is available for this tile."))
             return
         url = rec.get("info_url") or rec.get("download_url")
         if not url:
-            self._warn("该产品没有可打开的 URL。")
+            self._warn(self._t("该产品没有可打开的 URL。", "This product has no URL to open."))
             return
         QDesktopServices.openUrl(QUrl(url))
+
+    def _target_paths_for_product(self, tile, rec, folder):
+        url = QUrl(rec["download_url"])
+        filename = url.fileName()
+        if not filename:
+            filename = self._safe_filename(rec.get("title") or tile_name(tile[0], tile[1], self.active_mode)) + ".tif"
+        final_path = os.path.join(folder, filename)
+        return final_path, final_path + ".part"
 
     def download_checked(self):
         if not self.dock:
             return
+
+        self._ensure_cache_dir()
+        folder = self.cache_dir
 
         selected = []
         skipped_local = []
@@ -1243,126 +1653,149 @@ class USGSDEMTileFinderPlugin:
             item = self.dock.table.item(row, 0)
             if item and item.checkState() == Qt.CheckState.Checked:
                 tile = tuple(item.data(Qt.ItemDataRole.UserRole))
-                local_path = self.local_product_paths.get(tile)
-                if local_path and os.path.exists(local_path):
-                    skipped_local.append((tile, local_path))
-                    continue
-
                 rec = self.recommendations.get(tile)
                 if rec and rec.get("download_url"):
+                    final_path, _part_path = self._target_paths_for_product(tile, rec, folder)
+                    if os.path.exists(final_path) and self._raster_file_looks_valid(final_path):
+                        self.local_product_paths[tile] = final_path
+                        skipped_local.append((tile, final_path))
+                        continue
                     selected.append((tile, rec))
+                else:
+                    local_path = self.local_product_paths.get(tile)
+                    if local_path and os.path.exists(local_path):
+                        skipped_local.append((tile, local_path))
 
-        for tile, path in skipped_local:
-            if self.dock.add_after_download.isChecked():
-                self._add_raster_if_needed(path)
+        for tile, _path in skipped_local:
             self._set_tile_download_status(tile, 100, "local")
 
         if not selected:
             if skipped_local:
-                msg = (
-                    f"{len(skipped_local)} checked DEM(s) already exist locally and are ready to use."
-                    if self.lang == "en"
-                    else f"勾选的 {len(skipped_local)} 个 DEM 本地已经完整存在，可直接使用。"
-                )
-                self.dock.set_status(msg)
+                if self.dock.add_after_download.isChecked():
+                    self._import_tile_set([t for t, _ in skipped_local])
+                self.dock.set_status(self._t(
+                    f"勾选的 {len(skipped_local)} 个 DEM 本地已经完整存在，可直接使用。",
+                    f"{len(skipped_local)} checked DEM(s) already exist locally and are ready to use.",
+                ))
                 return
-            self._warn("请先勾选至少一个具有下载 URL 的 DEM。")
+            self._warn(self._t(
+                "请先勾选至少一个具有下载 URL 的 DEM。",
+                "Check at least one tile with an available download URL first.",
+            ))
             return
 
-        self._ensure_cache_dir()
-        self.clean_incomplete_files(silent=True)
-        folder = self.cache_dir
-
-        self.download_targets.clear()
-        self.download_progress.clear()
-        self.download_completed_paths.clear()
-        self.download_folder = folder
-        self.download_total_files = len(selected)
-
-        self.dock.progress_bar.setRange(0, 100)
-        self.dock.progress_bar.setValue(0)
-        self.dock.cancel_download_btn.setEnabled(True)
-        self.dock.cache_path_edit.setText(folder)
-
-        if self.lang == "en":
-            self.dock.progress_label.setText(
-                f"Preparing {len(selected)} download(s)…\nFixed folder: {folder}"
-            )
+        is_busy = bool(self.downloaders or self._download_queue)
+        if not is_busy:
+            self.clean_incomplete_files(silent=True)
+            self._download_cancel_requested = False
+            self._batch_downloaded_tiles = {t for t, _ in skipped_local}
+            self.download_targets.clear()
+            self.download_progress.clear()
+            self.download_completed_paths.clear()
+            self.download_folder = folder
+            self.download_total_files = 0
+            self.dock.progress_bar.setRange(0, 100)
+            self.dock.progress_bar.setValue(0)
         else:
-            self.dock.progress_label.setText(
-                f"准备下载 {len(selected)} 个 DEM…\n固定目录：{folder}"
-            )
+            self._download_cancel_requested = False
 
-        started = 0
+        queued_now = 0
         for tile, rec in selected:
-            url = QUrl(rec["download_url"])
-            filename = url.fileName()
-            if not filename:
-                filename = self._safe_filename(rec.get("title") or tile_name(tile[0], tile[1], self.active_mode)) + ".tif"
-
-            final_path = os.path.join(folder, filename)
-            part_path = final_path + ".part"
-
-            if os.path.exists(part_path):
-                try:
-                    os.remove(part_path)
-                except Exception as exc:
-                    QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
-
-            downloader = QgsFileDownloader(url, part_path, "", True)
-            downloader.downloadCompleted.connect(
-                lambda *_args, p=part_path, final=final_path, t=tile, rec=rec:
-                    self._download_completed_atomic(p, final, t, rec)
-            )
-            downloader.downloadProgress.connect(
-                lambda received, total, p=part_path:
-                    self._download_progress(p, received, total)
-            )
-            downloader.downloadError.connect(
-                lambda messages, p=part_path: self._download_error(p, messages)
-            )
-            downloader.downloadExited.connect(
-                lambda *_args, d=downloader: self._download_exited(d)
-            )
-
-            self.downloaders.append(downloader)
+            _final_path, part_path = self._target_paths_for_product(tile, rec, folder)
+            existing_state = self.download_progress.get(part_path)
+            if existing_state and existing_state.get("status") in ("queued", "downloading"):
+                continue
             self.download_targets[part_path] = tile
             self.download_progress[part_path] = {
                 "received": 0,
                 "total": self._expected_size_bytes(rec),
                 "finished": False,
+                "status": "queued",
             }
-            self._set_tile_download_status(tile, 0, "downloading")
-            downloader.startDownload()
-            started += 1
+            self._download_queue.append((tile, rec, 0))
+            self.download_total_files += 1
+            self._set_tile_download_status(tile, 0, "queued")
+            queued_now += 1
 
-        if self.lang == "en":
-            self.dock.set_status(
-                f"Started {started} DEM download(s) to fixed folder: {folder}"
-            )
-        else:
-            self.dock.set_status(
-                f"已开始下载 {started} 个 DEM 到固定目录：{folder}"
-            )
+        if queued_now == 0:
+            self.dock.set_status(self._t(
+                "所选 DEM 已在下载队列中。",
+                "Selected DEM tile(s) are already queued or downloading.",
+            ))
+            return
+
+        self.dock.cancel_download_btn.setEnabled(True)
+        self.dock.cache_path_edit.setText(folder)
+        self.dock.set_status(self._t(
+            f"已加入 {queued_now} 个 DEM 下载任务（最多 {MAX_CONCURRENT_DOWNLOADS} 并发，失败自动重试）→ {folder}",
+            f"Queued {queued_now} DEM download(s) (max {MAX_CONCURRENT_DOWNLOADS} concurrent, auto-retry) → {folder}",
+        ))
+        self._pump_download_queue()
         self._update_overall_download_progress()
 
-    def _download_completed_atomic(self, part_path, final_path, tile, rec):
+    def _pump_download_queue(self):
+        while (
+            not self._download_cancel_requested
+            and len(self.downloaders) < MAX_CONCURRENT_DOWNLOADS
+            and self._download_queue
+        ):
+            tile, rec, attempt = self._download_queue.pop(0)
+            self._start_single_download(tile, rec, attempt)
+
+    def _start_single_download(self, tile, rec, attempt=0):
+        folder = self.download_folder or self.cache_dir
+        url = QUrl(rec["download_url"])
+        final_path, part_path = self._target_paths_for_product(tile, rec, folder)
+
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except Exception as exc:
+                QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+
         state = self.download_progress.setdefault(
-            part_path, {"received": 0, "total": 0, "finished": False}
+            part_path,
+            {"received": 0, "total": self._expected_size_bytes(rec), "finished": False, "status": "downloading"},
         )
-        state["finished"] = True
-        if state.get("total", 0) > 0:
-            state["received"] = state["total"]
+        state["received"] = 0
+        state["finished"] = False
+        state["status"] = "downloading"
+        state["attempt"] = attempt
+
+        downloader = QgsFileDownloader(url, part_path, "", True)
+        downloader.downloadCompleted.connect(
+            lambda *_args, p=part_path, final=final_path, t=tile, r=rec, att=attempt:
+                self._download_completed_atomic(p, final, t, r, att)
+        )
+        downloader.downloadProgress.connect(
+            lambda received, total, p=part_path:
+                self._download_progress(p, received, total)
+        )
+        downloader.downloadError.connect(
+            lambda messages, p=part_path, t=tile, r=rec, att=attempt:
+                self._download_error(p, messages, t, r, att)
+        )
+        downloader.downloadExited.connect(
+            lambda *_args, d=downloader: self._download_exited(d)
+        )
+
+        self.downloaders.append(downloader)
+        self._set_tile_download_status(tile, 0, "downloading")
+        downloader.startDownload()
+
+    def _download_completed_atomic(self, part_path, final_path, tile, rec, attempt=0):
+        state = self.download_progress.setdefault(
+            part_path, {"received": 0, "total": 0, "finished": False, "status": "downloading"}
+        )
 
         try:
             expected = self._expected_size_bytes(rec)
             actual = os.path.getsize(part_path) if os.path.exists(part_path) else 0
 
-            if expected and actual:
-                if actual < expected * 0.98:
-                    raise IOError(
-                        f"Incomplete file: {actual} bytes < expected {expected} bytes"
-                    )
+            # Avoid falsely rejecting re-compressed USGS COGs: only reject if clearly truncated (<50%)
+            # or GDAL/QGIS cannot open the GeoTIFF cleanly.
+            if expected and actual and actual < expected * 0.50:
+                raise IOError(f"Truncated file: {actual} bytes < 50% of expected {expected} bytes")
 
             if not self._raster_file_looks_valid(part_path):
                 raise IOError("Downloaded GeoTIFF cannot be opened as a valid raster.")
@@ -1371,29 +1804,32 @@ class USGSDEMTileFinderPlugin:
                 os.remove(final_path)
             os.replace(part_path, final_path)
 
+            state["finished"] = True
+            state["status"] = "completed"
+            if state.get("total", 0) > 0:
+                state["received"] = state["total"]
+            else:
+                state["total"] = actual
+                state["received"] = actual
+
             self.local_product_paths[tile] = final_path
             self.local_files_by_tile.setdefault(tile, [])
             if final_path not in self.local_files_by_tile[tile]:
                 self.local_files_by_tile[tile].append(final_path)
             self.download_completed_paths.add(final_path)
+            self._batch_downloaded_tiles.add(tile)
             self._set_tile_download_status(tile, 100, "completed")
             self._update_tile_layer_attributes()
-
-            if self.dock and self.dock.add_after_download.isChecked():
-                self._add_raster_if_needed(final_path)
-
             self._update_overall_download_progress()
 
-            msg = (
-                f"Download complete: {os.path.basename(final_path)}"
-                if self.lang == "en"
-                else f"下载完成：{os.path.basename(final_path)}"
-            )
             self.iface.messageBar().pushMessage(
                 "USGS DEM Tile Finder",
-                msg,
+                self._t(
+                    f"下载完成：{os.path.basename(final_path)}",
+                    f"Download complete: {os.path.basename(final_path)}",
+                ),
                 level=Qgis.MessageLevel.Success,
-                duration=5,
+                duration=4,
             )
         except Exception as exc:
             try:
@@ -1401,35 +1837,78 @@ class USGSDEMTileFinderPlugin:
                     os.remove(part_path)
             except Exception as rm_exc:
                 QgsMessageLog.logMessage(str(rm_exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+
+            if not self._download_cancel_requested and attempt < MAX_DOWNLOAD_RETRIES:
+                state["status"] = "queued"
+                state["finished"] = False
+                self._download_queue.append((tile, rec, attempt + 1))
+                self._set_tile_download_status(tile, None, "retrying")
+                return
+
+            state["finished"] = True
+            state["status"] = "failed"
             self._set_tile_download_status(tile, 0, "failed")
             self._update_overall_download_progress()
-            self._warn(
-                f"Downloaded file failed validation: {exc}"
-                if self.lang == "en"
-                else f"下载文件校验失败，已删除未完成文件：{exc}"
-            )
+            self._warn(self._t(
+                f"下载文件校验失败，已删除未完成文件：{exc}",
+                f"Downloaded file failed validation: {exc}",
+            ))
 
-    def _download_error(self, path, messages):
-        state = self.download_progress.setdefault(path, {"received": 0, "total": 0, "finished": False})
+    def _download_error(self, path, messages, tile=None, rec=None, attempt=0):
+        state = self.download_progress.setdefault(
+            path, {"received": 0, "total": 0, "finished": False, "status": "downloading"}
+        )
+        tile = tile or self.download_targets.get(path)
+
+        if self._download_cancel_requested:
+            state["finished"] = True
+            state["status"] = "canceled"
+            if tile:
+                self._set_tile_download_status(tile, None, "canceled")
+            self._update_overall_download_progress()
+            return
+
+        if rec is not None and attempt < MAX_DOWNLOAD_RETRIES:
+            state["status"] = "queued"
+            state["finished"] = False
+            self._download_queue.append((tile, rec, attempt + 1))
+            if tile:
+                self._set_tile_download_status(tile, None, "retrying")
+            self._update_overall_download_progress()
+            return
+
         state["finished"] = True
-        tile = self.download_targets.get(path)
+        state["status"] = "failed"
         if tile:
             self._set_tile_download_status(tile, 0, "failed")
         self._update_overall_download_progress()
-        if self.lang == "en":
-            self._warn(f"Download failed {os.path.basename(path)}: {'; '.join(messages)}")
-        else:
-            self._warn(f"下载失败 {os.path.basename(path)}：{'；'.join(messages)}")
+        err_text = "; ".join(messages) if isinstance(messages, (list, tuple)) else str(messages)
+        self._warn(self._t(
+            f"下载失败 {os.path.basename(path)}：{err_text}",
+            f"Download failed {os.path.basename(path)}: {err_text}",
+        ))
 
     def _download_exited(self, downloader):
         try:
             self.downloaders.remove(downloader)
-        except ValueError:
-            pass
-        if not self.downloaders and self.dock:
+        except ValueError as exc:
+            QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+
+        self._pump_download_queue()
+
+        if not self.downloaders and not self._download_queue and self.dock:
             self.dock.cancel_download_btn.setEnabled(False)
             self._update_overall_download_progress()
             self.clean_incomplete_files(silent=True)
+            # Run unified import (VRT + Clip + Hillshade + Contours + Slope) when batch finishes!
+            if (
+                not self._download_cancel_requested
+                and self.dock.add_after_download.isChecked()
+                and self._batch_downloaded_tiles
+            ):
+                tiles_to_import = sorted(self._batch_downloaded_tiles)
+                self._batch_downloaded_tiles.clear()
+                self._import_tile_set(tiles_to_import)
 
     # ---------------- Local DEM cache ----------------
 
@@ -1444,7 +1923,7 @@ class USGSDEMTileFinderPlugin:
         self._ensure_cache_dir()
         folder = QFileDialog.getExistingDirectory(
             self.iface.mainWindow(),
-            "Choose USGS DEM Cache Folder" if self.lang == "en" else "选择 USGS DEM 固定目录",
+            self._t("选择 USGS DEM 固定目录", "Choose USGS DEM Cache Folder"),
             self.cache_dir,
         )
         if not folder:
@@ -1460,56 +1939,68 @@ class USGSDEMTileFinderPlugin:
         self._populate_table(query_state=self._tr("queried") if self.recommendations else self._tr("not_queried"))
         self.update_details()
 
-        msg = (
-            f"Fixed DEM folder changed to: {folder}"
-            if self.lang == "en"
-            else f"固定 DEM 目录已改为：{folder}"
-        )
+        msg = self._t(f"固定 DEM 目录已改为：{folder}", f"Fixed DEM folder changed to: {folder}")
         if removed:
-            msg += (
-                f" ({removed} incomplete file(s) removed)"
-                if self.lang == "en"
-                else f"（同时清理 {removed} 个未完成文件）"
-            )
+            msg += self._t(f"（同时清理 {removed} 个 .part 临时文件）", f" ({removed} stale .part file(s) removed)")
         self.dock.set_status(msg)
 
     def clean_incomplete_files(self, silent=False):
+        """Remove stale .part files safely. Only check/remove broken .tif files on explicit user confirmation."""
         self._ensure_cache_dir()
-        removed = 0
+        removed_parts = 0
+        active_part_paths = {
+            os.path.normcase(os.path.abspath(p))
+            for p, s in self.download_progress.items()
+            if not s.get("finished")
+        }
 
         for path in Path(self.cache_dir).glob("*.part"):
-            if str(path) in self.download_targets and any(
-                not s.get("finished")
-                for p, s in self.download_progress.items()
-                if p == str(path)
-            ):
+            if os.path.normcase(os.path.abspath(str(path))) in active_part_paths:
                 continue
             try:
                 path.unlink()
-                removed += 1
+                removed_parts += 1
             except Exception as exc:
                 QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
 
+        if silent:
+            return removed_parts
+
+        broken_tifs = []
         for ext in ("*.tif", "*.tiff", "*.TIF", "*.TIFF"):
             for path in Path(self.cache_dir).glob(ext):
-                if not path.is_file():
-                    continue
-                if not self._raster_file_looks_valid(str(path)):
+                if path.is_file() and not self._raster_file_looks_valid(str(path)):
+                    broken_tifs.append(path)
+
+        removed_tifs = 0
+        if broken_tifs and self.dock:
+            names_preview = "\n".join(p.name for p in broken_tifs[:8])
+            if len(broken_tifs) > 8:
+                names_preview += f"\n… (+{len(broken_tifs) - 8})"
+            answer = QMessageBox.question(
+                self.dock,
+                "USGS DEM Tile Finder",
+                self._t(
+                    f"检测到 {len(broken_tifs)} 个无法作为有效栅格打开的 .tif 文件：\n\n{names_preview}\n\n确认删除这些损坏文件？",
+                    f"Found {len(broken_tifs)} unreadable .tif file(s) in cache:\n\n{names_preview}\n\nDelete these corrupted files?",
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                for p in broken_tifs:
                     try:
-                        path.unlink()
-                        removed += 1
+                        p.unlink()
+                        removed_tifs += 1
                     except Exception as exc:
                         QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
 
-        if not silent and self.dock:
-            if self.lang == "en":
-                self.dock.set_status(
-                    f"Incomplete-file cleanup finished: {removed} file(s) removed."
-                )
-            else:
-                self.dock.set_status(
-                    f"未完成文件清理完成：删除 {removed} 个文件。"
-                )
+        total_removed = removed_parts + removed_tifs
+        if self.dock:
+            self.dock.set_status(self._t(
+                f"未完成文件清理完成：删除 {removed_parts} 个 .part 临时文件、{removed_tifs} 个损坏 .tif。",
+                f"Cleanup finished: removed {removed_parts} .part file(s) and {removed_tifs} corrupted .tif file(s).",
+            ))
             if self.display_tiles:
                 try:
                     self.scan_local_cache(auto_import=False)
@@ -1519,15 +2010,34 @@ class USGSDEMTileFinderPlugin:
                     )
                 except Exception as exc:
                     QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
-        return removed
+        return total_removed
+
+    def _refresh_preferred_local_for_tile(self, tile):
+        paths = self.local_files_by_tile.get(tile) or []
+        if not paths:
+            self.local_product_paths.pop(tile, None)
+            return
+        rec = self.recommendations.get(tile)
+        preferred = None
+        if rec:
+            url_name = QUrl(rec.get("download_url", "")).fileName()
+            if url_name:
+                for p in paths:
+                    if os.path.basename(p).lower() == url_name.lower():
+                        preferred = p
+                        break
+            if preferred is None:
+                title_name = self._safe_filename(rec.get("title") or "")
+                for p in paths:
+                    if title_name and title_name.lower() in os.path.basename(p).lower():
+                        preferred = p
+                        break
+        if preferred is None:
+            preferred = max(paths, key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
+        self.local_product_paths[tile] = preferred
 
     def scan_local_cache(self, auto_import=True):
-        """
-        Scan every GeoTIFF in the fixed cache and index it by the active mode's tile key:
-        - MODE_USGS_1M: xNNyNNN (10km UTM)
-        - MODE_USGS_10M: USGS_13_nNNwNNN (1x1 deg 1/3 arc-sec)
-        - MODE_USGS_30M: USGS_1_nNNwNNN (1x1 deg 1 arc-sec)
-        """
+        """Scan GeoTIFFs in the fixed cache and index them by the active mode's tile key."""
         self._ensure_cache_dir()
         self.local_product_paths = {}
         self.local_files_by_tile = {}
@@ -1542,6 +2052,11 @@ class USGSDEMTileFinderPlugin:
                 continue
 
             name = path.name
+            # Skip plugin-derived clipped/slope rasters when indexing raw USGS tiles
+            low_name = name.lower()
+            if "_clipped." in low_name or "_slope." in low_name:
+                continue
+
             tile = self._parse_tile_from_filename(name, mode=self.active_mode)
             if tile is None:
                 continue
@@ -1557,40 +2072,14 @@ class USGSDEMTileFinderPlugin:
             self.local_files_by_tile.setdefault(tile, []).append(str(path))
             valid_files.append(str(path))
 
-        for tile, paths in self.local_files_by_tile.items():
-            rec = self.recommendations.get(tile)
-            preferred = None
+        for tile in list(self.local_files_by_tile.keys()):
+            self._refresh_preferred_local_for_tile(tile)
 
-            if rec:
-                url_name = QUrl(rec.get("download_url", "")).fileName()
-                if url_name:
-                    for p in paths:
-                        if os.path.basename(p).lower() == url_name.lower():
-                            preferred = p
-                            break
-
-                if preferred is None:
-                    title_name = self._safe_filename(rec.get("title") or "")
-                    for p in paths:
-                        if title_name and title_name.lower() in os.path.basename(p).lower():
-                            preferred = p
-                            break
-
-            if preferred is None:
-                preferred = max(
-                    paths,
-                    key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
-                )
-
-            self.local_product_paths[tile] = preferred
-
-        imported = 0
-        return len(valid_files), imported
+        return len(valid_files), 0
 
     def _parse_tile_from_filename(self, filename, mode=None):
         m_mode = mode or self.active_mode
         if m_mode == MODE_USGS_10M:
-            # Distinguish 1/3 arc-sec (USGS_13_...) from 1 arc-sec (USGS_1_...) when prefixes are present
             low = filename.lower()
             if "usgs_1_" in low and "usgs_13_" not in low:
                 return None
@@ -1630,21 +2119,14 @@ class USGSDEMTileFinderPlugin:
         )
         self.update_details()
 
-        shown_local = sum(
-            1 for t in self.display_tiles if t in self.local_product_paths
-        )
-
+        shown_local = sum(1 for t in self.display_tiles if t in self.local_product_paths)
         if self.dock:
-            if self.lang == "en":
-                self.dock.set_status(
-                    f"Local cache refreshed ({self._mode_label()}): {found} valid DEM file(s) indexed; "
-                    f"{shown_local} downloaded tile(s) in the current map grid."
-                )
-            else:
-                self.dock.set_status(
-                    f"本地缓存已刷新（{self._mode_label()}）：共识别 {found} 个当前精度有效 DEM；"
-                    f"当前地图网格中有 {shown_local} 个区块已下载。"
-                )
+            self.dock.set_status(self._t(
+                f"本地缓存已刷新（{self._mode_label()}）：共识别 {found} 个有效 DEM；当前地图网格中有 {shown_local} 个区块已下载。",
+                f"Local cache refreshed ({self._mode_label()}): {found} valid DEM(s) indexed; {shown_local} tile(s) ready in grid.",
+            ))
+
+    # ---------------- Terrain derivatives: Hillshade, Clip, Contours, Slope ----------------
 
     def _add_hillshade_for_layer(self, dem_path, base_name):
         hs_name = f"{base_name} [Hillshade]"
@@ -1655,13 +2137,248 @@ class USGSDEMTileFinderPlugin:
         if not hs_layer.isValid():
             return False
         try:
+            crs = hs_layer.crs()
+            is_geo = bool(crs.isValid() and crs.isGeographic())
+            unit_name = str(crs.mapUnits()) if crs.isValid() else ""
+            z_factor = hillshade_z_factor(is_geo, unit_name)
+
             renderer = QgsHillshadeRenderer(hs_layer.dataProvider(), 1, 315.0, 45.0)
+            renderer.setZFactor(z_factor)
+            if hasattr(renderer, "setMultiDirectional"):
+                renderer.setMultiDirectional(True)
             hs_layer.setRenderer(renderer)
-            hs_layer.setOpacity(0.45)
+
+            mult = _multiply_blend_mode()
+            if mult is not None:
+                hs_layer.setBlendMode(mult)
+                hs_layer.setOpacity(0.55)
+            else:
+                hs_layer.setOpacity(0.45)
         except Exception as exc:
             QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
         QgsProject.instance().addMapLayer(hs_layer)
         return True
+
+    def _clip_dem_to_target_layer(self, src_dem_path, base_name):
+        """Clip the DEM/VRT to the active Parcel/vector layer extent plus user-configured buffer."""
+        target = self._find_target_vector_layer()
+        if target is None:
+            self._warn(self._t(
+                "未找到可裁剪的目标 Parcel/矢量图层，已导入完整 DEM。",
+                "No target Parcel/vector layer found for clipping; loaded full DEM instead.",
+            ))
+            return None
+
+        dem_layer = QgsRasterLayer(src_dem_path, "__clip_crs_probe__")
+        if not dem_layer.isValid():
+            return None
+        dem_crs = dem_layer.crs()
+        dem_ext = dem_layer.extent()
+
+        rect = target.boundingBoxOfSelected() if target.selectedFeatureCount() > 0 else target.extent()
+        if rect.isNull():
+            return None
+
+        if target.crs() != dem_crs and target.crs().isValid() and dem_crs.isValid():
+            tr = QgsCoordinateTransform(target.crs(), dem_crs, QgsProject.instance())
+            rect = tr.transformBoundingBox(rect)
+
+        buf_m = float(self.dock.clip_buf_spin.value()) if self.dock else 100.0
+        if dem_crs.isValid() and dem_crs.isGeographic():
+            lat_rad = math.radians(max(-80.0, min(80.0, rect.center().y())))
+            dy = buf_m / METERS_PER_DEGREE_LAT
+            dx = buf_m / max(1000.0, METERS_PER_DEGREE_LAT * math.cos(lat_rad))
+            clip_rect = QgsRectangle(
+                rect.xMinimum() - dx,
+                rect.yMinimum() - dy,
+                rect.xMaximum() + dx,
+                rect.yMaximum() + dy,
+            )
+        else:
+            unit_str = str(dem_crs.mapUnits()).lower() if dem_crs.isValid() else ""
+            buf_units = buf_m * FEET_PER_METER if ("foot" in unit_str or "feet" in unit_str) else buf_m
+            clip_rect = QgsRectangle(
+                rect.xMinimum() - buf_units,
+                rect.yMinimum() - buf_units,
+                rect.xMaximum() + buf_units,
+                rect.yMaximum() + buf_units,
+            )
+
+        clip_rect = clip_rect.intersect(dem_ext)
+        if clip_rect.isEmpty():
+            self._warn(self._t(
+                "目标地块图层与所选 DEM 没有重叠区域，已跳过裁剪。",
+                "Target Parcel/vector layer does not overlap the DEM; clipping skipped.",
+            ))
+            return None
+
+        try:
+            from osgeo import gdal
+            out_dir = self.cache_dir
+            safe_target = self._safe_filename(target.name())[:32]
+            out_path = os.path.join(
+                out_dir,
+                f"{base_name}_{safe_target}_buf{int(buf_m)}m_clipped.tif",
+            )
+            opts = gdal.WarpOptions(
+                outputBounds=(
+                    clip_rect.xMinimum(),
+                    clip_rect.yMinimum(),
+                    clip_rect.xMaximum(),
+                    clip_rect.yMaximum(),
+                ),
+                creationOptions=["COMPRESS=DEFLATE", "TILED=YES"],
+            )
+            ds = gdal.Warp(out_path, src_dem_path, options=opts)
+            if ds is not None:
+                ds.FlushCache()
+                ds = None
+            if os.path.exists(out_path) and self._raster_file_looks_valid(out_path):
+                return out_path
+        except Exception as exc:
+            QgsMessageLog.logMessage(f"DEM clip error: {exc}", "USGS DEM Tile Finder", Qgis.MessageLevel.Warning)
+        return None
+
+    def _generate_contours(self, dem_path, base_name):
+        """Generate contours in feet or meters via GDAL with both ELEV_M and ELEV_FT attributes."""
+        if not self.dock:
+            return None
+        interval_val, unit = self.dock.current_contour_spec()
+        interval_m = contour_interval_meters(interval_val, unit)
+        tag = f"{interval_val:g}{unit}"
+        out_path = os.path.join(self.cache_dir, f"{base_name}_contours_{tag}.gpkg")
+
+        try:
+            from osgeo import gdal, ogr, osr
+
+            ds = gdal.Open(dem_path)
+            if ds is None:
+                return None
+            band = ds.GetRasterBand(1)
+            nodata = band.GetNoDataValue()
+            use_nodata = 1 if nodata is not None else 0
+            nodata_val = float(nodata) if nodata is not None else 0.0
+
+            srs = osr.SpatialReference()
+            wkt = ds.GetProjection()
+            if wkt:
+                srs.ImportFromWkt(wkt)
+
+            drv = ogr.GetDriverByName("GPKG")
+            if os.path.exists(out_path):
+                try:
+                    drv.DeleteDataSource(out_path)
+                except Exception as exc:
+                    QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+
+            out_ds = drv.CreateDataSource(out_path)
+            layer = out_ds.CreateLayer("contours", srs=srs if wkt else None, geom_type=ogr.wkbLineString)
+            layer.CreateField(ogr.FieldDefn("ID", ogr.OFTInteger))
+            layer.CreateField(ogr.FieldDefn("ELEV_M", ogr.OFTReal))
+            layer.CreateField(ogr.FieldDefn("ELEV_FT", ogr.OFTReal))
+
+            gdal.ContourGenerate(
+                band,
+                float(interval_m),
+                0.0,
+                [],
+                use_nodata,
+                nodata_val,
+                layer,
+                0,
+                1,
+            )
+
+            layer.StartTransaction()
+            layer.ResetReading()
+            feat = layer.GetNextFeature()
+            while feat is not None:
+                elev_m = feat.GetField("ELEV_M")
+                if elev_m is not None:
+                    feat.SetField("ELEV_FT", round(float(elev_m) * FEET_PER_METER, 2))
+                    layer.SetFeature(feat)
+                feat = layer.GetNextFeature()
+            layer.CommitTransaction()
+
+            out_ds = None
+            ds = None
+
+            if not os.path.exists(out_path):
+                return None
+
+            layer_name = f"{base_name} [Contours {tag}]"
+            vlayer = QgsVectorLayer(out_path, layer_name, "ogr")
+            if vlayer.isValid():
+                line_sym = QgsLineSymbol.createSimple({
+                    "color": "122,74,26,210",
+                    "width": "0.32",
+                })
+                vlayer.setRenderer(QgsSingleSymbolRenderer(line_sym))
+
+                pal = QgsPalLayerSettings()
+                pal.enabled = True
+                pal.isExpression = True
+                pal.fieldName = (
+                    "round(\"ELEV_FT\", 1) || ' ft'"
+                    if unit == "ft"
+                    else "round(\"ELEV_M\", 2) || ' m'"
+                )
+                pal.placement = Qgis.LabelPlacement.Curved
+                fmt = QgsTextFormat()
+                fmt.setSize(7.5)
+                fmt.setColor(QColor(95, 52, 14))
+                buf = QgsTextBufferSettings()
+                buf.setEnabled(True)
+                buf.setSize(0.8)
+                buf.setColor(QColor(255, 255, 255, 220))
+                fmt.setBuffer(buf)
+                pal.setFormat(fmt)
+                vlayer.setLabeling(QgsVectorLayerSimpleLabeling(pal))
+                vlayer.setLabelsEnabled(True)
+                QgsProject.instance().addMapLayer(vlayer)
+                return out_path
+        except Exception as exc:
+            QgsMessageLog.logMessage(f"Contour generation failed: {exc}", "USGS DEM Tile Finder", Qgis.MessageLevel.Warning)
+        return None
+
+    def _generate_slope(self, dem_path, base_name):
+        """Generate terrain slope raster in degrees via GDAL DEMProcessing."""
+        out_path = os.path.join(self.cache_dir, f"{base_name}_slope.tif")
+        try:
+            from osgeo import gdal
+
+            probe = QgsRasterLayer(dem_path, "__slope_crs_probe__")
+            is_geo = bool(probe.isValid() and probe.crs().isValid() and probe.crs().isGeographic())
+            scale = METERS_PER_DEGREE_LAT if is_geo else 1.0
+
+            ds = gdal.DEMProcessing(
+                out_path,
+                dem_path,
+                "slope",
+                scale=scale,
+                computeEdges=True,
+                creationOptions=["COMPRESS=DEFLATE", "TILED=YES"],
+            )
+            if ds is not None:
+                ds.FlushCache()
+                ds = None
+
+            if os.path.exists(out_path):
+                self._add_raster_if_needed(out_path, display_name=f"{base_name} [Slope °]")
+                return out_path
+        except Exception as exc:
+            QgsMessageLog.logMessage(f"Slope generation failed: {exc}", "USGS DEM Tile Finder", Qgis.MessageLevel.Warning)
+        return None
+
+    def _apply_terrain_derivatives(self, dem_path, base_name):
+        if not self.dock:
+            return
+        if self.dock.hillshade_check.isChecked():
+            self._add_hillshade_for_layer(dem_path, base_name)
+        if self.dock.contour_check.isChecked():
+            self._generate_contours(dem_path, base_name)
+        if self.dock.slope_check.isChecked():
+            self._generate_slope(dem_path, base_name)
 
     def _import_tile_set(self, tiles):
         self.scan_local_cache(auto_import=False)
@@ -1680,39 +2397,55 @@ class USGSDEMTileFinderPlugin:
             valid_paths.append(path)
             tile_codes.append(code)
 
+        if not valid_paths:
+            return 0, 0, missing
+
         use_vrt = bool(self.dock and self.dock.build_vrt_check.isChecked() and len(valid_paths) >= 2)
-        use_hs = bool(self.dock and self.dock.hillshade_check.isChecked())
+        use_clip = bool(self.dock and self.dock.clip_check.isChecked())
 
-        if use_vrt:
-            try:
-                from osgeo import gdal
-                tag = "_".join(tile_codes[:4])
-                if len(tile_codes) > 4:
-                    tag += f"_plus{len(tile_codes) - 4}"
-                vrt_name = f"USGS_DEM_Mosaic_{tag}.vrt"
-                vrt_path = os.path.join(self.cache_dir, vrt_name)
-                ds = gdal.BuildVRT(vrt_path, valid_paths)
-                if ds is not None:
-                    ds.FlushCache()
-                    ds = None
-                if os.path.exists(vrt_path):
-                    if self._add_raster_if_needed(vrt_path):
-                        imported = 1
-                    else:
-                        already = 1
-                    if use_hs:
-                        self._add_hillshade_for_layer(vrt_path, os.path.splitext(vrt_name)[0])
-                    return imported, already, missing
-            except Exception as exc:
-                QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            if use_vrt:
+                try:
+                    from osgeo import gdal
+                    vrt_name = build_vrt_filename(self.active_mode, tile_codes)
+                    vrt_path = os.path.join(self.cache_dir, vrt_name)
+                    ds = gdal.BuildVRT(vrt_path, valid_paths)
+                    if ds is not None:
+                        ds.FlushCache()
+                        ds = None
+                    if os.path.exists(vrt_path):
+                        target_path = vrt_path
+                        target_base = os.path.splitext(vrt_name)[0]
+                        if use_clip:
+                            clipped = self._clip_dem_to_target_layer(vrt_path, target_base)
+                            if clipped:
+                                target_path = clipped
+                                target_base = os.path.splitext(os.path.basename(clipped))[0]
+                        if self._add_raster_if_needed(target_path):
+                            imported = 1
+                        else:
+                            already = 1
+                        self._apply_terrain_derivatives(target_path, target_base)
+                        return imported, already, missing
+                except Exception as exc:
+                    QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
 
-        for path in valid_paths:
-            if self._add_raster_if_needed(path):
-                imported += 1
-            else:
-                already += 1
-            if use_hs:
-                self._add_hillshade_for_layer(path, os.path.splitext(os.path.basename(path))[0])
+            for path in valid_paths:
+                target_path = path
+                target_base = os.path.splitext(os.path.basename(path))[0]
+                if use_clip:
+                    clipped = self._clip_dem_to_target_layer(path, target_base)
+                    if clipped:
+                        target_path = clipped
+                        target_base = os.path.splitext(os.path.basename(clipped))[0]
+                if self._add_raster_if_needed(target_path):
+                    imported += 1
+                else:
+                    already += 1
+                self._apply_terrain_derivatives(target_path, target_base)
+        finally:
+            QApplication.restoreOverrideCursor()
 
         return imported, already, missing
 
@@ -1725,22 +2458,12 @@ class USGSDEMTileFinderPlugin:
         )
 
         if self.dock:
-            if self.lang == "en":
-                msg = (
-                    f"Required DEM import: {imported} added, {already} already in QGIS, "
-                    f"{len(missing)} missing locally."
-                )
-            else:
-                msg = (
-                    f"所需 DEM 一键导入完成：新加入 {imported} 个，"
-                    f"已在 QGIS 中 {already} 个，本地缺少 {len(missing)} 个。"
-                )
+            msg = self._t(
+                f"所需 DEM 一键导入完成：新加入 {imported} 个，已在 QGIS 中 {already} 个，本地缺少 {len(missing)} 个。",
+                f"Required DEM import: {imported} added, {already} already in QGIS, {len(missing)} missing locally.",
+            )
             if missing:
-                msg += (
-                    " Missing: " + ", ".join(missing)
-                    if self.lang == "en"
-                    else " 缺少：" + "、".join(missing)
-                )
+                msg += self._t(" 缺少：" + "、".join(missing), " Missing: " + ", ".join(missing))
             self.dock.set_status(msg)
 
     def import_checked_local_dems(self):
@@ -1756,44 +2479,25 @@ class USGSDEMTileFinderPlugin:
                     checked_tiles.append(tuple(value))
 
         if not checked_tiles:
-            self._warn(
-                "请先勾选至少一个 Tile。"
-                if self.lang != "en"
-                else "Check at least one Tile first."
-            )
+            self._warn(self._t("请先勾选至少一个 Tile。", "Check at least one Tile first."))
             return
 
         imported, already, missing = self._import_tile_set(checked_tiles)
         self._update_tile_layer_attributes()
 
-        if self.lang == "en":
-            msg = (
-                f"Checked local DEM import: {imported} added, {already} already loaded, "
-                f"{len(missing)} not found locally."
-            )
-        else:
-            msg = (
-                f"勾选区块导入完成：新加入 {imported} 个，"
-                f"已加载 {already} 个，本地未找到 {len(missing)} 个。"
-            )
+        msg = self._t(
+            f"勾选区块导入完成：新加入 {imported} 个，已加载 {already} 个，本地未找到 {len(missing)} 个。",
+            f"Checked DEM import: {imported} added, {already} already loaded, {len(missing)} not found locally.",
+        )
         if missing:
-            msg += (
-                " Missing: " + ", ".join(missing)
-                if self.lang == "en"
-                else " 未找到：" + "、".join(missing)
-            )
+            msg += self._t(" 未找到：" + "、".join(missing), " Missing: " + ", ".join(missing))
         self.dock.set_status(msg)
 
     def _expected_size_bytes(self, rec):
         if not rec:
             return 0
         raw = rec.get("raw") or {}
-        value = (
-            raw.get("sizeInBytes")
-            or raw.get("size")
-            or rec.get("size")
-            or 0
-        )
+        value = raw.get("sizeInBytes") or raw.get("size") or rec.get("size") or 0
         try:
             if isinstance(value, str):
                 m = re.search(r"\d+", value.replace(",", ""))
@@ -1817,36 +2521,33 @@ class USGSDEMTileFinderPlugin:
             if not layer.isValid():
                 return False
             provider = layer.dataProvider()
-            valid = (
-                layer.width() > 0
-                and layer.height() > 0
-                and provider is not None
-            )
+            valid = layer.width() > 0 and layer.height() > 0 and provider is not None
             if valid:
                 self._valid_raster_cache[key] = sig
             return valid
         except Exception:
             return False
 
-    def _add_raster_if_needed(self, path):
+    def _add_raster_if_needed(self, path, display_name=None):
         path_norm = os.path.normcase(os.path.abspath(path))
         for layer in QgsProject.instance().mapLayers().values():
             try:
                 if isinstance(layer, QgsRasterLayer):
                     source = layer.source().split("|", 1)[0]
                     if os.path.normcase(os.path.abspath(source)) == path_norm:
+                        layer.triggerRepaint()
                         return False
             except Exception as exc:
                 QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
 
-        layer = self.iface.addRasterLayer(path, os.path.basename(path))
+        layer = self.iface.addRasterLayer(path, display_name or os.path.basename(path))
         return bool(layer and layer.isValid())
 
     # ---------------- Download progress ----------------
 
     def _download_progress(self, path, received, total):
         state = self.download_progress.setdefault(
-            path, {"received": 0, "total": 0, "finished": False}
+            path, {"received": 0, "total": 0, "finished": False, "status": "downloading"}
         )
         state["received"] = max(0, int(received))
         if int(total) > 0:
@@ -1879,21 +2580,26 @@ class USGSDEMTileFinderPlugin:
                 return
 
             if state == "completed":
-                text = "Downloaded" if self.lang == "en" else "下载完成"
+                text = self._t("下载完成", "Downloaded", "Descargado", "Téléchargé")
             elif state == "failed":
-                text = "Failed" if self.lang == "en" else "下载失败"
+                text = self._t("下载失败", "Failed", "Fallido", "Échoué")
             elif state == "canceled":
-                text = "Canceled" if self.lang == "en" else "已取消"
+                text = self._t("已取消", "Canceled", "Cancelado", "Annulé")
+            elif state == "queued":
+                text = self._t("排队中", "Queued", "En cola", "En file")
+            elif state == "retrying":
+                text = self._t("重试中…", "Retrying…", "Reintentando…", "Nouvel essai…")
             elif state == "local":
-                text = "Local / Ready" if self.lang == "en" else "本地已有 / 可用"
+                text = self._t("本地已有 / 可用", "Local / Ready", "Local / Listo", "Local / Prêt")
             else:
                 if percent is None:
-                    text = "Downloading…" if self.lang == "en" else "下载中…"
+                    text = self._t("下载中…", "Downloading…", "Descargando…", "Téléchargement…")
                 else:
-                    text = (
-                        f"Downloading {percent}%"
-                        if self.lang == "en"
-                        else f"下载中 {percent}%"
+                    text = self._t(
+                        f"下载中 {percent}%",
+                        f"Downloading {percent}%",
+                        f"Descargando {percent}%",
+                        f"Téléchargement {percent}%",
                     )
             status_item.setText(text)
             break
@@ -1906,23 +2612,32 @@ class USGSDEMTileFinderPlugin:
         if not states:
             self.dock.progress_bar.setRange(0, 100)
             self.dock.progress_bar.setValue(0)
-            self.dock.progress_label.setText(
-                "No download started."
-                if self.lang == "en"
-                else "尚未开始下载。"
-            )
+            self.dock.progress_label.setText(self._t("尚未开始下载。", "No active downloads."))
             return
+
+        completed_cnt = sum(1 for s in states if s.get("status") == "completed")
+        failed_cnt = sum(1 for s in states if s.get("status") == "failed")
+        canceled_cnt = sum(1 for s in states if s.get("status") == "canceled")
+        finished_cnt = sum(1 for s in states if s.get("finished"))
 
         known_total = sum(s.get("total", 0) for s in states if s.get("total", 0) > 0)
         known_received = sum(
             min(s.get("received", 0), s.get("total", 0))
             for s in states
-            if s.get("total", 0) > 0
+            if s.get("total", 0) > 0 and s.get("status") not in ("failed", "canceled")
         )
-        finished = sum(1 for s in states if s.get("finished"))
 
-        if known_total > 0:
-            percent = max(0, min(100, int(round(known_received * 100.0 / known_total))))
+        all_done = finished_cnt >= self.download_total_files and self.download_total_files > 0
+        if all_done:
+            self.dock.progress_bar.setRange(0, 100)
+            if failed_cnt == 0 and canceled_cnt == 0:
+                self.dock.progress_bar.setValue(100)
+            else:
+                pct = int(round(completed_cnt * 100.0 / max(1, self.download_total_files)))
+                self.dock.progress_bar.setValue(pct)
+            self.dock.cancel_download_btn.setEnabled(False)
+        elif known_total > 0:
+            percent = max(0, min(99, int(round(known_received * 100.0 / known_total))))
             self.dock.progress_bar.setRange(0, 100)
             self.dock.progress_bar.setValue(percent)
         else:
@@ -1931,33 +2646,24 @@ class USGSDEMTileFinderPlugin:
         rec_text = self._format_bytes(known_received)
         total_text = self._format_bytes(known_total) if known_total > 0 else "—"
         folder = self.download_folder
-
-        if self.lang == "en":
-            label = (
-                f"Files: {finished}/{self.download_total_files} complete  |  "
-                f"Data: {rec_text} / {total_text}"
-            )
-            if folder:
-                label += f"\nFixed folder: {folder}"
-        else:
-            label = (
-                f"文件：{finished}/{self.download_total_files} 完成  |  "
-                f"数据：{rec_text} / {total_text}"
-            )
-            if folder:
-                label += f"\n固定目录：{folder}"
+        extra_fail = (
+            self._t(f" / {failed_cnt} 失败", f" / {failed_cnt} failed")
+            if failed_cnt
+            else ""
+        )
+        label = self._t(
+            f"文件：{completed_cnt}/{self.download_total_files} 成功{extra_fail}  |  数据：{rec_text} / {total_text}",
+            f"Files: {completed_cnt}/{self.download_total_files} done{extra_fail}  |  Data: {rec_text} / {total_text}",
+        )
+        if folder:
+            label += self._t(f"\n固定目录：{folder}", f"\nCache folder: {folder}")
 
         self.dock.progress_label.setText(label)
 
-        if finished >= self.download_total_files and self.download_total_files > 0:
-            self.dock.progress_bar.setRange(0, 100)
-            self.dock.progress_bar.setValue(100)
-            self.dock.cancel_download_btn.setEnabled(False)
-
     def cancel_all_downloads(self):
+        self._download_cancel_requested = True
+        self._download_queue.clear()
         active = list(self.downloaders)
-        if not active:
-            return
         for downloader in active:
             try:
                 downloader.cancelDownload()
@@ -1968,16 +2674,13 @@ class USGSDEMTileFinderPlugin:
             state = self.download_progress.get(path, {})
             if not state.get("finished"):
                 state["finished"] = True
+                state["status"] = "canceled"
                 self._set_tile_download_status(tile, None, "canceled")
 
         self._update_overall_download_progress()
         if self.dock:
             self.dock.cancel_download_btn.setEnabled(False)
-            self.dock.set_status(
-                "Download cancellation requested."
-                if self.lang == "en"
-                else "已请求取消全部下载。"
-            )
+            self.dock.set_status(self._t("已请求取消全部下载。", "Download cancellation requested."))
 
     def _format_bytes(self, value):
         try:
@@ -1996,6 +2699,7 @@ class USGSDEMTileFinderPlugin:
     # ---------------- Clear / utility ----------------
 
     def clear_results(self):
+        self.cancel_all_downloads()
         self._remove_tile_layer()
         self.required_tiles = set()
         self.display_tiles = set()
@@ -2010,20 +2714,24 @@ class USGSDEMTileFinderPlugin:
         self._last_geom = None
         self._last_geom_crs = None
         self._auto_fallback_stage = 0
+        self._batch_downloaded_tiles.clear()
         self.download_progress.clear()
+        self.download_targets.clear()
         self.download_completed_paths.clear()
         self.download_folder = ""
         self.download_total_files = 0
         if self.dock:
             self.dock.table.setRowCount(0)
             self.dock.details.clear()
+            self.dock.version_combo.blockSignals(True)
+            self.dock.version_combo.clear()
+            self.dock.version_combo.setEnabled(False)
+            self.dock.version_combo.blockSignals(False)
             self.dock.progress_bar.setRange(0, 100)
             self.dock.progress_bar.setValue(0)
-            self.dock.progress_label.setText(
-                "No download started." if self.lang == "en" else "尚未开始下载。"
-            )
+            self.dock.progress_label.setText(self._t("尚未开始下载。", "No active downloads."))
             self.dock.cancel_download_btn.setEnabled(False)
-            self.dock.set_status("Results cleared." if self.lang == "en" else "结果已清除。")
+            self.dock.set_status(self._t("结果已清除。", "Results cleared."))
 
     def _current_tile(self):
         if not self.dock:

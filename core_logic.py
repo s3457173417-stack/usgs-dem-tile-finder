@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Pure-Python helpers for US USGS 3DEP DEM tile naming (1m, 10m, 30m) and version selection."""
+"""Pure-Python helpers for US USGS 3DEP DEM tile naming (1m, 10m, 30m), version selection, and terrain parameters."""
 
+import hashlib
 import math
 import re
 from collections import defaultdict
 
 TILE_SIZE = 10000.0
+FEET_PER_METER = 3.280839895013123
+METERS_PER_FOOT = 0.3048
+METERS_PER_DEGREE_LAT = 111320.0
 
 MODE_AUTO = "auto"
 MODE_USGS_1M = "usgs_1m"
@@ -15,6 +19,18 @@ MODE_USGS_30M = "usgs_30m"
 TILE_RE = re.compile(r"(?<![A-Za-z0-9])x\s*0*(\d{1,3})\s*y\s*0*(\d{2,4})(?!\d)", re.IGNORECASE)
 NED_TILE_RE = re.compile(r"(?<![A-Za-z0-9])([ns])(\d{2})([ew])(\d{3})(?![A-Za-z0-9])", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(20\d{2})\b")
+
+CONTOUR_PRESETS = [
+    ("1 ft", 1.0, "ft"),
+    ("2 ft", 2.0, "ft"),
+    ("5 ft", 5.0, "ft"),
+    ("10 ft", 10.0, "ft"),
+    ("0.5 m", 0.5, "m"),
+    ("1 m", 1.0, "m"),
+    ("2 m", 2.0, "m"),
+    ("5 m", 5.0, "m"),
+    ("10 m", 10.0, "m"),
+]
 
 
 def tile_index(easting, northing):
@@ -109,6 +125,95 @@ def parse_tile_identifier(text):
     return None
 
 
+def parse_latlon_input(text):
+    """Parse a direct 'lat, lon' or 'N33.45 W112.07' string into (lon, lat) in WGS84.
+
+    Returns (lon, lat) tuple or None if the input does not look like a coordinate pair.
+    """
+    s = str(text or "").strip()
+    if not s:
+        return None
+
+    # Hemisphere-annotated pair: e.g., "33.4484 N, 112.0740 W" or "N33.4484 W112.0740"
+    m_hem = re.fullmatch(
+        r"([NS])?\s*([+-]?\d{1,2}(?:\.\d+)?)\s*°?\s*([NS])?"
+        r"[\s,;]+([EW])?\s*([+-]?\d{1,3}(?:\.\d+)?)\s*°?\s*([EW])?",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if m_hem:
+        h_lat = (m_hem.group(1) or m_hem.group(3) or "").upper()
+        h_lon = (m_hem.group(4) or m_hem.group(6) or "").upper()
+        if h_lat or h_lon:
+            lat = float(m_hem.group(2))
+            lon = float(m_hem.group(5))
+            if h_lat == "S":
+                lat = -abs(lat)
+            elif h_lat == "N":
+                lat = abs(lat)
+            if h_lon == "W":
+                lon = -abs(lon)
+            elif h_lon == "E":
+                lon = abs(lon)
+            if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+                return lon, lat
+
+    # Plain decimal pair: "33.4484, -112.0740" (or "lon, lat" if first number > 90)
+    m_dec = re.fullmatch(
+        r"([+-]?\d{1,3}(?:\.\d+)?)[\s,;]+([+-]?\d{1,3}(?:\.\d+)?)",
+        s,
+    )
+    if not m_dec:
+        return None
+    a = float(m_dec.group(1))
+    b = float(m_dec.group(2))
+    # Auto-detect (lon, lat) vs (lat, lon) for Western Hemisphere / US coordinates
+    if abs(a) > 90.0 and abs(b) <= 90.0 and abs(a) <= 180.0:
+        return a, b
+    if abs(a) <= 90.0 and abs(b) <= 180.0:
+        # Standard "lat, lon" convention (e.g. Google Maps copy-paste: 33.4484, -112.0740)
+        return b, a
+    return None
+
+
+def mode_short_tag(mode):
+    return {
+        MODE_USGS_1M: "1m",
+        MODE_USGS_10M: "10m",
+        MODE_USGS_30M: "30m",
+    }.get(mode, "dem")
+
+
+def build_vrt_filename(mode, tile_codes):
+    """Build a collision-free VRT filename including resolution and a deterministic hash."""
+    ordered = sorted(str(c) for c in (tile_codes or []))
+    res_tag = mode_short_tag(mode)
+    prefix = "_".join(ordered[:3]) if ordered else "empty"
+    if len(ordered) > 3:
+        prefix += f"_plus{len(ordered) - 3}"
+    digest = hashlib.sha256("|".join(ordered).encode("utf-8")).hexdigest()[:6]
+    return f"USGS_DEM_{res_tag}_Mosaic_{prefix}_{digest}.vrt"
+
+
+def hillshade_z_factor(is_geographic, horizontal_unit="meters"):
+    """Compute the proper Hillshade Z-factor so geographic (degree) DEMs do not render black."""
+    if is_geographic:
+        return 1.0 / METERS_PER_DEGREE_LAT
+    unit = str(horizontal_unit or "").lower()
+    if "foot" in unit or "feet" in unit:
+        return FEET_PER_METER
+    return 1.0
+
+
+def contour_interval_meters(value, unit="ft"):
+    val = float(value)
+    if val <= 0:
+        raise ValueError("Contour interval must be positive.")
+    if str(unit or "").lower().startswith("f"):
+        return val * METERS_PER_FOOT
+    return val
+
+
 def project_tail(title, mode=MODE_USGS_1M):
     """Return the part after tile identifier; normally the collection/project/date name."""
     if not title:
@@ -162,7 +267,6 @@ def normalize_product(raw, mode=MODE_USGS_1M):
         or raw.get("productTitle")
         or ""
     )
-    tile = parse_tile_from_title(title, mode=mode)
     download = (
         raw.get("downloadURL")
         or raw.get("downloadUrl")
@@ -170,6 +274,11 @@ def normalize_product(raw, mode=MODE_USGS_1M):
         or raw.get("url")
         or ""
     )
+    # Parse tile from title first; fall back to download URL filename when title omits tile code.
+    tile = parse_tile_from_title(title, mode=mode)
+    if tile is None and download:
+        tile = parse_tile_from_title(str(download).rsplit("/", 1)[-1], mode=mode)
+
     info = (
         raw.get("moreInfo")
         or raw.get("metaUrl")

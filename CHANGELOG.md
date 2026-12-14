@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0
+
+- Added US address, city/ZIP, and `lat, lon` direct locator (`locate_by_address_or_coord`);
+- Added one-click DEM clipping to the active Parcel/vector layer plus configurable buffer (`0–5000 m`);
+- Added GDAL contour generation supporting US feet (`1ft / 2ft / 5ft / 10ft`) and meters (`0.5m–10m`) with both `ELEV_M` and `ELEV_FT` attributes, plus optional Slope (`°`) raster output;
+- Fixed geographic-CRS Hillshade Z-factor (`1 / 111320`) for 10m/30m DEMs and upgraded Hillshade to multidirectional `Multiply` blend mode;
+- Added per-tile historical LiDAR version selector dropdown in Section 4;
+- Upgraded downloader to a 3-slot concurrent queue with automatic retry (up to 2×), accurate failed/canceled progress reporting, and unified VRT/Clip/Terrain auto-import when a batch completes;
+- Added batch check buttons (`Required / Missing / All / None`) and double-click tile row zoom/highlight;
+- Fixed QGIS 4 / PyQt6 `QgsField` `QMetaType` compatibility, stopped silent `.tif` deletion on startup (now only cleans `.part` automatically and asks confirmation before removing broken `.tif`), made VRT names collision-free across resolutions, fixed legend label refresh on language change, fixed `es`/`fr` dynamic messages, added right-click cancel on Pick Point, and handled single-point vector layers cleanly.
+
+## 0.4.2
+
+- Added Ko-fi sponsorship link in toolbar and metadata; full Bandit and Qt6 compliance.
+
 ## 0.4.0
 
 - Added `③ Parcel / Layer` button (`use_active_layer_extent`) to detect required DEM tiles directly from the active Parcel/vector layer extent;
