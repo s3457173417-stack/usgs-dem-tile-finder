@@ -1,5 +1,10 @@
 # USGS 3DEP DEM Tile Finder for QGIS (`v0.4.2`)
 
+[![QGIS Plugin](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.latest_version&label=QGIS%20Plugin&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
+[![QGIS Downloads](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.downloads&label=QGIS%20Downloads&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
+[![CI](https://github.com/s3457173417-stack/usgs-dem-tile-finder/actions/workflows/ci.yml/badge.svg)](https://github.com/s3457173417-stack/usgs-dem-tile-finder/actions/workflows/ci.yml)
+[![QGIS 3.28+ / Qt6](https://img.shields.io/badge/QGIS-3.28%2B%20%7C%20Qt6-589632)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
+[![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)](LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20Me%20a%20Coffee%20☕-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/susnzhe)
 
 Nationwide US **USGS 3DEP Digital Elevation Model (DEM)** finder, local cache manager, and downloader for QGIS (`1m`, `10m 1/3 arc-sec`, and `30m 1 arc-sec`) with automatic resolution fallback, active Parcel/vector layer detection, seamless VRT mosaic & Hillshade generation, one-click satellite basemap, and a 4-language UI (`English` default, `简体中文`, `Español`, `Français`).
@@ -28,8 +33,12 @@ Nationwide US **USGS 3DEP Digital Elevation Model (DEM)** finder, local cache ma
 
 ## Installation
 
-1. Download the plugin `.zip` from Releases (or clone this repository into your QGIS `python/plugins/usgs_dem_tile_finder` folder).
-2. In QGIS, open **Plugins → Manage and Install Plugins → Install from ZIP**, or enable **USGS DEM Tile Finder** in the Installed tab.
+1. **Official QGIS Plugin Repository (Recommended)**:
+   - Open QGIS → **Plugins → Manage and Install Plugins** → search **`USGS DEM Tile Finder`** → click **Install Plugin**.
+   - Official page: https://plugins.qgis.org/plugins/usgs_dem_tile_finder/
+2. **Manual Install from GitHub Releases**:
+   - Download the latest plugin `.zip` from [GitHub Releases](https://github.com/s3457173417-stack/usgs-dem-tile-finder/releases) (or clone this repository into your QGIS `python/plugins/usgs_dem_tile_finder` folder).
+   - In QGIS, open **Plugins → Manage and Install Plugins → Install from ZIP**, or enable **USGS DEM Tile Finder** in the Installed tab.
 
 ---
 

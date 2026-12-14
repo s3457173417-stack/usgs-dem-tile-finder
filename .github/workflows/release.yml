@@ -1,0 +1,95 @@
+name: Release Plugin Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish a release for (e.g. v0.4.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish QGIS Plugin ZIP
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run pre-release verification
+        run: |
+          python -m pip install --upgrade pip bandit
+          python -m py_compile *.py
+          bandit -r . -x ./.git,./.github
+
+      - name: Build QGIS plugin ZIP and release notes
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python - <<'EOF'
+          import os
+          import zipfile
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          plugin_dir = "usgs_dem_tile_finder"
+          out_zip = Path(f"{plugin_dir}-{tag}.zip")
+          exclude_dirs = {".git", ".github", "__pycache__", ".vscode", ".idea"}
+          exclude_files = {".gitignore", ".DS_Store", "Thumbs.db"}
+          exclude_exts = {".pyc", ".pyo", ".zip", ".vrt", ".part"}
+
+          with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(Path(".").rglob("*")):
+                  if any(part in exclude_dirs for part in path.parts):
+                      continue
+                  if path.is_dir() or path.name in exclude_files or path.suffix in exclude_exts:
+                      continue
+                  info = zipfile.ZipInfo.from_file(path, arcname=f"{plugin_dir}/{path.as_posix()}")
+                  info.external_attr = 0o644 << 16
+                  zf.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+
+          notes = "\n".join([
+              f"Official QGIS plugin release `{tag}` for **USGS DEM Tile Finder**.",
+              "",
+              "### Installation",
+              "- **Recommended (Official QGIS Plugin Repository):** Open QGIS -> **Plugins -> Manage and Install Plugins** -> search **USGS DEM Tile Finder** ([Official Plugin Page](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)).",
+              f"- **Manual ZIP Install:** Download `{out_zip.name}` below -> QGIS -> **Plugins -> Manage and Install Plugins -> Install from ZIP**.",
+              "",
+              "### Highlights",
+              "- Nationwide US USGS 3DEP multi-resolution DEM workflow (`Auto` / `1m` / `10m` / `30m`) with automatic fallback",
+              "- Active Parcel / vector layer detection, seamless GDAL VRT mosaic, automatic Hillshade, and one-click satellite basemap",
+              "- Full PyQt6 / Qt6 compatibility (`supportsQt6=True`) and 100% pass rate on QGIS official Security Scan (Bandit)",
+              "- 4-language UI (`English`, `简体中文`, `Español`, `Français`) and optional Ko-fi support link",
+          ])
+          Path("release_notes.md").write_text(notes, encoding="utf-8")
+          print(f"Created {out_zip} ({out_zip.stat().st_size} bytes)")
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ZIP_FILE="usgs_dem_tile_finder-${RELEASE_TAG}.zip"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${ZIP_FILE}" --clobber
+            gh release edit "${RELEASE_TAG}" --title "USGS DEM Tile Finder ${RELEASE_TAG}" --notes-file release_notes.md
+          else
+            gh release create "${RELEASE_TAG}" "${ZIP_FILE}" \
+              --title "USGS DEM Tile Finder ${RELEASE_TAG}" \
+              --notes-file release_notes.md
+          fi

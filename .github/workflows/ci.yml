@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  validate:
+    name: Validate, Lint & Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install QA tools
+        run: python -m pip install --upgrade pip bandit
+
+      - name: Compile Python sources
+        run: python -m py_compile *.py
+
+      - name: Validate QGIS metadata.txt
+        run: |
+          python - <<'EOF'
+          import configparser
+          from pathlib import Path
+
+          cfg = configparser.ConfigParser(interpolation=None)
+          cfg.read("metadata.txt", encoding="utf-8")
+          assert "general" in cfg, "Missing [general] section in metadata.txt"
+          g = cfg["general"]
+          required = [
+              "name",
+              "qgisMinimumVersion",
+              "description",
+              "about",
+              "version",
+              "supportsQt6",
+              "author",
+              "email",
+              "repository",
+              "tracker",
+              "homepage",
+              "license",
+              "category",
+              "icon",
+          ]
+          missing = [k for k in required if not g.get(k, "").strip()]
+          assert not missing, f"Missing required metadata fields: {missing}"
+          assert g.get("supportsQt6").strip().lower() == "true", "supportsQt6 must be True"
+          assert Path(g.get("icon").strip()).is_file(), "Icon file does not exist"
+          print(f"metadata.txt OK: {g['name']} v{g['version']} (Qt6={g['supportsQt6']})")
+          EOF
+
+      - name: Security scan (Bandit)
+        run: bandit -r . -x ./.git,./.github
+
+      - name: Check PyQt6 compatibility (.exec_ guard)
+        run: |
+          python - <<'EOF'
+          import re
+          from pathlib import Path
+
+          issues = []
+          for path in sorted(Path(".").glob("*.py")):
+              text = path.read_text(encoding="utf-8")
+              for idx, line in enumerate(text.splitlines(), 1):
+                  if re.search(r"\.exec_\s*\(", line):
+                      issues.append(f"{path}:{idx}: deprecated .exec_() call")
+          assert not issues, "Qt6 compatibility issues found:\n" + "\n".join(issues)
+          print("PyQt6 static guard passed.")
+          EOF
+
+      - name: Dry-run plugin ZIP packaging
+        run: |
+          python - <<'EOF'
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          plugin_dir = "usgs_dem_tile_finder"
+          exclude_dirs = {".git", ".github", "__pycache__", ".vscode", ".idea"}
+          exclude_files = {".gitignore", ".DS_Store", "Thumbs.db"}
+          exclude_exts = {".pyc", ".pyo", ".zip", ".vrt", ".part"}
+
+          out_path = Path(tempfile.gettempdir()) / f"{plugin_dir}_ci_check.zip"
+          count = 0
+          with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(Path(".").rglob("*")):
+                  if any(part in exclude_dirs for part in path.parts):
+                      continue
+                  if path.is_dir() or path.name in exclude_files or path.suffix in exclude_exts:
+                      continue
+                  zf.write(path, arcname=f"{plugin_dir}/{path.as_posix()}")
+                  count += 1
+          assert count >= 5, f"Unexpectedly few packaged files: {count}"
+          print(f"Packaged {count} files cleanly into {plugin_dir}/")
+          EOF
