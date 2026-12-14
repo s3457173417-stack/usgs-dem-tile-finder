@@ -1,4 +1,4 @@
-# USGS 3DEP DEM Tile Finder for QGIS (`v0.5.0`)
+# USGS 3DEP DEM Tile Finder for QGIS (`v0.5.1`)
 
 [![QGIS Plugin](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.latest_version&label=QGIS%20Plugin&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
 [![QGIS Downloads](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.downloads&label=QGIS%20Downloads&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
@@ -14,6 +14,10 @@ Nationwide US **USGS 3DEP Digital Elevation Model (DEM)** toolkit for QGIS (`1m`
 > 💬 **Feedback & Feature Requests / 欢迎大家反馈**: Found a bug, have workflow suggestions, or want new features? Everyone is warmly welcome to share feedback in [**GitHub Discussions**](https://github.com/s3457173417-stack/usgs-dem-tile-finder/discussions) or open a [**GitHub Issue**](https://github.com/s3457173417-stack/usgs-dem-tile-finder/issues) — 非常欢迎大家在讨论区留言交流、反馈使用问题或提出新功能建议！
 
 ---
+
+## What's New in `v0.5.1`
+
+- Fixed small clipped DEM GeoTIFFs (< 4 KB when DEFLATE-compressed over a single parcel) being rejected by the tile size threshold; validated end-to-end inside real QGIS 3.44.10 LTR (Hillshade Z-factor, 2 ft contours, Slope, Parcel Clip, and live USGS TNMAccess queries).
 
 ## What's New in `v0.5.0`
 

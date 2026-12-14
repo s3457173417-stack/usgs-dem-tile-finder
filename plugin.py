@@ -81,7 +81,7 @@ from .core_logic import (
 from .dock import FinderDock
 
 
-PLUGIN_VERSION = "0.5.0"
+PLUGIN_VERSION = "0.5.1"
 API_URL = "https://tnmaccess.nationalmap.gov/api/v1/products"
 ARCGIS_GEOCODER_URL = (
     "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates"
@@ -2233,8 +2233,10 @@ class USGSDEMTileFinderPlugin:
             if ds is not None:
                 ds.FlushCache()
                 ds = None
-            if os.path.exists(out_path) and self._raster_file_looks_valid(out_path):
-                return out_path
+            if os.path.exists(out_path):
+                chk = QgsRasterLayer(out_path, "__usgs_clip_validation__")
+                if chk.isValid() and chk.width() > 0 and chk.height() > 0:
+                    return out_path
         except Exception as exc:
             QgsMessageLog.logMessage(f"DEM clip error: {exc}", "USGS DEM Tile Finder", Qgis.MessageLevel.Warning)
         return None
@@ -2511,7 +2513,7 @@ class USGSDEMTileFinderPlugin:
             if not os.path.exists(path):
                 return False
             st = os.stat(path)
-            if st.st_size < 4096:
+            if st.st_size < 256:
                 return False
             key = os.path.normcase(os.path.abspath(path))
             sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)

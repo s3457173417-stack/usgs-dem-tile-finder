@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+- Fixed clipped small-parcel DEFLATE GeoTIFFs (< 4 KB) being rejected by the minimum byte-size check during `_clip_dem_to_target_layer` (now validated directly via `QgsRasterLayer` width/height).
+
 ## 0.5.0
 
 - Added US address, city/ZIP, and `lat, lon` direct locator (`locate_by_address_or_coord`);
