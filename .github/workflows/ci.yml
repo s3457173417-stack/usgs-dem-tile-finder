@@ -40,10 +40,10 @@ jobs:
           required = [
               "name",
               "qgisMinimumVersion",
+              "qgisMaximumVersion",
               "description",
               "about",
               "version",
-              "supportsQt6",
               "author",
               "email",
               "repository",
@@ -55,9 +55,9 @@ jobs:
           ]
           missing = [k for k in required if not g.get(k, "").strip()]
           assert not missing, f"Missing required metadata fields: {missing}"
-          assert g.get("supportsQt6").strip().lower() == "true", "supportsQt6 must be True"
+          assert "supportsQt6" not in g, "Deprecated supportsQt6 field should not be used; use qgisMaximumVersion=4.99"
           assert Path(g.get("icon").strip()).is_file(), "Icon file does not exist"
-          print(f"metadata.txt OK: {g['name']} v{g['version']} (Qt6={g['supportsQt6']})")
+          print(f"metadata.txt OK: {g['name']} v{g['version']} (QGIS {g['qgisMinimumVersion']}..{g['qgisMaximumVersion']})")
           EOF
 
       - name: Security scan (Bandit)

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+- Added **Exact Polygon Mask Clip** (`Polygon Mask` vs `Bounding Box` mode selector on the existing clip row): clips imported DEMs/VRTs strictly to the active Parcel/watershed polygon boundary (+ accurate metric buffer) with clean NoData outside, and safely buffers or falls back for Point/Line layers;
+- Added optional **Match Project CRS** single-pass bilinear reprojection (`gdal.Warp`) so imported/clipped DEMs align directly with US State Plane or custom QGIS project CRS without double resampling;
+- Added optional **DEM Elevation Unit (`Meters (m)` / `US Feet (ft)`)** conversion with strip-by-strip low-memory processing, `ELEVATION_UNITS=ft` raster metadata, and consistent unit scaling across Contours, Hillshade, and Slope;
+- Upgraded the top basemap button into a unified **Layers** menu adding **Esri World Imagery (Satellite)**, **USGS 3DEP Shaded Relief**, **USGS National Map Topo**, and official federal **FEMA NFHL Flood Hazard Zones + BFE** overlay;
+- Fixed geographic-CRS Slope scaling with latitude (`cos(lat)`) correction and fixed locale-independent QGIS `DistanceUnit` detection (resolving `IntEnum` stringification bug on State Plane feet CRS);
+- Updated `metadata.txt` for QGIS 4 readiness (`qgisMaximumVersion=4.99`, removed deprecated `supportsQt6`).
+
 ## 0.5.1
 
 - Fixed clipped small-parcel DEFLATE GeoTIFFs (< 4 KB) being rejected by the minimum byte-size check during `_clip_dem_to_target_layer` (now validated directly via `QgsRasterLayer` width/height).

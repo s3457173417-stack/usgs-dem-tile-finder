@@ -16,6 +16,12 @@ MODE_USGS_1M = "usgs_1m"
 MODE_USGS_10M = "usgs_10m"
 MODE_USGS_30M = "usgs_30m"
 
+CLIP_MODE_MASK = "mask"
+CLIP_MODE_BBOX = "bbox"
+
+ELEV_UNIT_METERS = "m"
+ELEV_UNIT_FEET = "ft"
+
 TILE_RE = re.compile(r"(?<![A-Za-z0-9])x\s*0*(\d{1,3})\s*y\s*0*(\d{2,4})(?!\d)", re.IGNORECASE)
 NED_TILE_RE = re.compile(r"(?<![A-Za-z0-9])([ns])(\d{2})([ew])(\d{3})(?![A-Za-z0-9])", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(20\d{2})\b")
@@ -195,14 +201,32 @@ def build_vrt_filename(mode, tile_codes):
     return f"USGS_DEM_{res_tag}_Mosaic_{prefix}_{digest}.vrt"
 
 
-def hillshade_z_factor(is_geographic, horizontal_unit="meters"):
-    """Compute the proper Hillshade Z-factor so geographic (degree) DEMs do not render black."""
+def hillshade_z_factor(is_geographic, horizontal_unit="meters", vertical_unit="m", center_lat=None):
+    """Compute the proper Hillshade Z-factor matching horizontal CRS units and vertical elevation units."""
+    v_is_feet = str(vertical_unit or "m").lower().startswith("f")
+    v_in_m = METERS_PER_FOOT if v_is_feet else 1.0
+
     if is_geographic:
-        return 1.0 / METERS_PER_DEGREE_LAT
+        cos_lat = 1.0
+        if center_lat is not None:
+            lat_clamped = max(-80.0, min(80.0, float(center_lat)))
+            cos_lat = max(0.17, math.cos(math.radians(lat_clamped)))
+        return v_in_m / (METERS_PER_DEGREE_LAT * cos_lat)
+
     unit = str(horizontal_unit or "").lower()
-    if "foot" in unit or "feet" in unit:
-        return FEET_PER_METER
-    return 1.0
+    h_in_m = METERS_PER_FOOT if ("foot" in unit or "feet" in unit) else 1.0
+    return v_in_m / h_in_m
+
+
+def slope_scale(is_geographic, horizontal_unit="meters", vertical_unit="m", center_lat=None):
+    """Compute GDAL DEMProcessing 'slope' scale (ratio of vertical units per 1 horizontal unit)."""
+    zf = hillshade_z_factor(
+        is_geographic=is_geographic,
+        horizontal_unit=horizontal_unit,
+        vertical_unit=vertical_unit,
+        center_lat=center_lat,
+    )
+    return 1.0 / zf if zf > 0 else 1.0
 
 
 def contour_interval_meters(value, unit="ft"):
@@ -212,6 +236,18 @@ def contour_interval_meters(value, unit="ft"):
     if str(unit or "").lower().startswith("f"):
         return val * METERS_PER_FOOT
     return val
+
+
+def contour_interval_in_dem_units(value, contour_unit="ft", dem_elev_unit="m"):
+    """Return contour interval expressed in the DEM raster's own vertical elevation unit."""
+    val = float(value)
+    if val <= 0:
+        raise ValueError("Contour interval must be positive.")
+    c_is_ft = str(contour_unit or "ft").lower().startswith("f")
+    d_is_ft = str(dem_elev_unit or "m").lower().startswith("f")
+    if d_is_ft:
+        return val if c_is_ft else val * FEET_PER_METER
+    return val * METERS_PER_FOOT if c_is_ft else val
 
 
 def project_tail(title, mode=MODE_USGS_1M):

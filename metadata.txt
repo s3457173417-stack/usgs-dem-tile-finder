@@ -1,10 +1,11 @@
 [general]
 name=USGS DEM Tile Finder
 qgisMinimumVersion=3.28
-description=Nationwide US USGS 3DEP DEM toolkit (1m/10m/30m) with address/coord locator, Parcel clipping, contours (ft/m), multidirectional Hillshade & Slope, VRT mosaic, historical LiDAR version switcher, queued downloads, and 4 languages (EN/ZH/ES/FR).
-about=Nationwide US USGS 3DEP DEM finder, downloader, and terrain toolkit via TNMAccess API. Defaults to Auto mode (prefers USGS 1m DEM xNNyNNN and falls back to seamless nationwide USGS 10m 1/3 arc-sec or 30m 1 arc-sec nNNwNNN tiles). Locate by US address/ZIP, lat/lon coordinates, map click, canvas extent, or active Parcel/vector layer. Supports historical LiDAR version switching, queued concurrent downloads with retry, seamless VRT mosaic, Parcel/Layer clipping with buffer, auto contours in US feet (ft) or meters (m), multidirectional Multiply-blend Hillshade (auto-corrected Z-factor for geographic DEMs), Slope raster, one-click satellite basemap, and 4-language UI (English, 简体中文, Español, Français). Feedback & Discussions: https://github.com/s3457173417-stack/usgs-dem-tile-finder/discussions | Support / Buy Me a Coffee: https://ko-fi.com/susnzhe
-version=0.5.1
-supportsQt6=True
+qgisMaximumVersion=4.99
+description=Nationwide US USGS 3DEP DEM toolkit (1m/10m/30m) with exact polygon mask clipping, project CRS reprojection, US Feet (ft) elevation export, FEMA NFHL flood hazard zones & USGS basemaps, contours (ft/m), multidirectional Hillshade & Slope, VRT mosaic, historical LiDAR switcher, and 4 languages (EN/ZH/ES/FR).
+about=Nationwide US USGS 3DEP DEM finder, downloader, and terrain toolkit via TNMAccess API. Defaults to Auto mode (prefers USGS 1m DEM xNNyNNN and falls back to seamless nationwide USGS 10m 1/3 arc-sec or 30m 1 arc-sec nNNwNNN tiles). Locate by US address/ZIP, lat/lon coordinates, map click, canvas extent, or active Parcel/vector layer. Features exact polygon mask or bounding-box clipping with metric buffer, optional single-pass reprojection to QGIS Project CRS (e.g. State Plane), optional DEM elevation conversion to US feet (ft), one-click US reference layers (Esri Satellite, USGS 3DEP Shaded Relief, USGS Topo, and FEMA NFHL Flood Hazard Zones + BFE overlay), seamless VRT mosaic, auto contours (ft/m), multidirectional Multiply-blend Hillshade & latitude/unit-corrected Slope raster, historical LiDAR version switcher, queued concurrent downloads with retry, and 4-language UI (English, 简体中文, Español, Français). Feedback & Discussions: https://github.com/s3457173417-stack/usgs-dem-tile-finder/discussions | Support / Buy Me a Coffee: https://ko-fi.com/susnzhe
+version=0.6.0
+changelog=0.6.0: Added exact Polygon Mask clipping (with NoData outside boundary + accurate metric buffer), optional single-pass Project CRS reprojection (bilinear warp), optional DEM elevation export in US Feet (ft) with consistent contour/hillshade/slope unit scaling, latitude-corrected geographic Slope scale, unified Reference Layers menu (Esri Satellite, USGS 3DEP Shaded Relief, USGS Topo, and official FEMA NFHL Flood Hazard Zones + BFE overlay), and QGIS 4 (qgisMaximumVersion=4.99) metadata cleanup.
 author=s3457173417-stack
 email=3457173417@qq.com
 repository=https://github.com/s3457173417-stack/usgs-dem-tile-finder
@@ -13,6 +14,6 @@ homepage=https://github.com/s3457173417-stack/usgs-dem-tile-finder
 license=GPL-2.0-or-later
 category=Raster
 icon=icon.png
-tags=USGS,DEM,3DEP,NED,elevation,tiles,TNMAccess,hydrology,US,terrain,hillshade,VRT,contours,slope,clip
+tags=USGS,DEM,3DEP,NED,LiDAR,elevation,tiles,TNMAccess,hydrology,floodplain,FEMA,US,terrain,hillshade,VRT,contours,slope,clip
 experimental=False
 deprecated=False

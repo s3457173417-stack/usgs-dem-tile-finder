@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from qgis.PyQt.QtCore import Qt, QUrl, QUrlQuery, QSettings
@@ -50,6 +51,7 @@ from qgis.core import (
     QgsSingleSymbolRenderer,
     QgsTextBufferSettings,
     QgsTextFormat,
+    QgsUnitTypes,
     QgsVectorLayer,
     QgsVectorLayerSimpleLabeling,
     QgsWkbTypes,
@@ -57,8 +59,13 @@ from qgis.core import (
 from qgis.gui import QgsMapToolEmitPoint
 
 from .core_logic import (
+    CLIP_MODE_BBOX,
+    CLIP_MODE_MASK,
+    ELEV_UNIT_FEET,
+    ELEV_UNIT_METERS,
     FEET_PER_METER,
     METERS_PER_DEGREE_LAT,
+    METERS_PER_FOOT,
     MODE_AUTO,
     MODE_USGS_10M,
     MODE_USGS_1M,
@@ -66,7 +73,7 @@ from .core_logic import (
     TILE_SIZE,
     build_vrt_filename,
     choose_recommendations,
-    contour_interval_meters,
+    contour_interval_in_dem_units,
     deg_tile_index,
     hillshade_z_factor,
     mode_short_tag,
@@ -74,6 +81,7 @@ from .core_logic import (
     parse_latlon_input,
     parse_tile_from_title,
     parse_tile_identifier,
+    slope_scale,
     tile_bounds,
     tile_index,
     tile_name,
@@ -81,7 +89,7 @@ from .core_logic import (
 from .dock import FinderDock
 
 
-PLUGIN_VERSION = "0.5.1"
+PLUGIN_VERSION = "0.6.0"
 API_URL = "https://tnmaccess.nationalmap.gov/api/v1/products"
 ARCGIS_GEOCODER_URL = (
     "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates"
@@ -108,6 +116,17 @@ def _make_qgs_field(name, is_int=False):
         if vtype is not None:
             return QgsField(name, vtype)
     return QgsField(name)
+
+
+def _crs_unit_name(crs):
+    if not crs or not crs.isValid():
+        return ""
+    unit = crs.mapUnits()
+    if unit == Qgis.DistanceUnit.Feet:
+        return "feet"
+    if unit == Qgis.DistanceUnit.Meters:
+        return "meters"
+    return str(QgsUnitTypes.encodeUnit(unit) or "").lower()
 
 
 def _multiply_blend_mode():
@@ -216,7 +235,10 @@ class USGSDEMTileFinderPlugin:
             self.dock.pick_btn.clicked.connect(self.activate_pick_point)
             self.dock.extent_btn.clicked.connect(self.use_canvas_extent)
             self.dock.layer_btn.clicked.connect(self.use_active_layer_extent)
-            self.dock.basemap_btn.clicked.connect(self.add_us_basemap)
+            self.dock.act_basemap_esri.triggered.connect(self.add_us_basemap)
+            self.dock.act_basemap_usgs_relief.triggered.connect(self.add_usgs_shaded_relief)
+            self.dock.act_basemap_usgs_topo.triggered.connect(self.add_usgs_topo)
+            self.dock.act_overlay_fema.triggered.connect(self.add_fema_flood_zones)
             self.dock.source_combo.currentIndexChanged.connect(self._on_source_mode_changed)
             self.dock.query_btn.clicked.connect(self.query_usgs)
             self.dock.zoom_btn.clicked.connect(self.zoom_to_tiles)
@@ -702,32 +724,171 @@ class USGSDEMTileFinderPlugin:
 
         self._after_tiles_built()
 
-    def add_us_basemap(self):
-        basemap_name = "Esri World Imagery (Satellite)"
+    def _add_reference_raster_layer(
+        self,
+        layer_name,
+        uri,
+        provider="wms",
+        bottom=True,
+        opacity=1.0,
+        already_msg="",
+        added_msg="",
+        failed_msg="",
+        fallback_uri=None,
+        fallback_provider=None,
+    ):
         for lyr in QgsProject.instance().mapLayers().values():
-            if lyr.name() == basemap_name:
-                if self.dock:
-                    self.dock.set_status(self._t(
-                        "卫星底图已在当前工程中。",
-                        "Satellite basemap is already in the project.",
-                    ))
-                return
-        uri = (
-            "type=xyz&url=https://server.arcgisonline.com/ArcGIS/rest/services/"
-            "World_Imagery/MapServer/tile/%7Bz%7D/%7By%7D/%7Bx%7D&zmax=19&zmin=0"
-        )
-        layer = QgsRasterLayer(uri, basemap_name, "wms")
+            if lyr.name() == layer_name:
+                if self.dock and already_msg:
+                    self.dock.set_status(already_msg)
+                return False
+
+        layer = QgsRasterLayer(uri, layer_name, provider)
+        if not layer.isValid() and fallback_uri and fallback_provider:
+            layer = QgsRasterLayer(fallback_uri, layer_name, fallback_provider)
+
         if layer.isValid():
+            if opacity < 1.0:
+                layer.setOpacity(opacity)
             QgsProject.instance().addMapLayer(layer, False)
-            QgsProject.instance().layerTreeRoot().insertLayer(-1, layer)
+            root = QgsProject.instance().layerTreeRoot()
+            if bottom:
+                root.insertLayer(-1, layer)
+            else:
+                root.insertLayer(0, layer)
             self.canvas.refresh()
-            if self.dock:
-                self.dock.set_status(self._t(
-                    "已在底层加载 Esri World Imagery 高清卫星底图。",
-                    "Added Esri World Imagery satellite basemap.",
-                    "Mapa base satelital Esri World Imagery añadido.",
-                    "Fond satellite Esri World Imagery ajouté.",
-                ))
+            if self.dock and added_msg:
+                self.dock.set_status(added_msg)
+            return True
+
+        QgsMessageLog.logMessage(
+            f"Failed to load reference layer {layer_name}: {layer.error().message()}",
+            "USGS DEM Tile Finder",
+            Qgis.MessageLevel.Warning,
+        )
+        if self.dock and failed_msg:
+            self.dock.set_status(failed_msg)
+        return False
+
+    def add_us_basemap(self):
+        return self._add_reference_raster_layer(
+            layer_name="Esri World Imagery (Satellite)",
+            uri=(
+                "type=xyz&url=https://server.arcgisonline.com/ArcGIS/rest/services/"
+                "World_Imagery/MapServer/tile/%7Bz%7D/%7By%7D/%7Bx%7D&zmax=19&zmin=0"
+            ),
+            provider="wms",
+            bottom=True,
+            already_msg=self._t(
+                "卫星底图已在当前工程中。",
+                "Satellite basemap is already in the project.",
+                "El mapa base satelital ya está en el proyecto.",
+                "Le fond satellite est déjà dans le projet.",
+            ),
+            added_msg=self._t(
+                "已在底层加载 Esri World Imagery 高清卫星底图。",
+                "Added Esri World Imagery satellite basemap.",
+                "Mapa base satelital Esri World Imagery añadido.",
+                "Fond satellite Esri World Imagery ajouté.",
+            ),
+            failed_msg=self._t(
+                "加载 Esri 卫星底图失败，请检查网络连接。",
+                "Failed to load Esri satellite basemap; check network connection.",
+                "Error al cargar el mapa base satelital Esri.",
+                "Échec du chargement du fond satellite Esri.",
+            ),
+        )
+
+    def add_usgs_shaded_relief(self):
+        return self._add_reference_raster_layer(
+            layer_name="USGS 3DEP Shaded Relief",
+            uri=(
+                "type=xyz&url=https://basemap.nationalmap.gov/arcgis/rest/services/"
+                "USGSShadedReliefOnly/MapServer/tile/%7Bz%7D/%7By%7D/%7Bx%7D&zmax=16&zmin=0"
+            ),
+            provider="wms",
+            bottom=True,
+            already_msg=self._t(
+                "USGS 3DEP 山体阴影底图已在当前工程中。",
+                "USGS 3DEP Shaded Relief basemap is already in the project.",
+                "El mapa base USGS 3DEP Shaded Relief ya está en el proyecto.",
+                "Le fond USGS 3DEP Shaded Relief est déjà dans le projet.",
+            ),
+            added_msg=self._t(
+                "已在底层加载 USGS 3DEP 山体阴影参考底图。",
+                "Added USGS 3DEP Shaded Relief basemap.",
+                "Mapa base USGS 3DEP Shaded Relief añadido.",
+                "Fond USGS 3DEP Shaded Relief ajouté.",
+            ),
+            failed_msg=self._t(
+                "加载 USGS 山体阴影底图失败，请检查网络。",
+                "Failed to load USGS 3DEP Shaded Relief basemap.",
+                "Error al cargar el relieve sombreado USGS 3DEP.",
+                "Échec du chargement du relief ombré USGS 3DEP.",
+            ),
+        )
+
+    def add_usgs_topo(self):
+        return self._add_reference_raster_layer(
+            layer_name="USGS National Map Topo",
+            uri=(
+                "type=xyz&url=https://basemap.nationalmap.gov/arcgis/rest/services/"
+                "USGSTopo/MapServer/tile/%7Bz%7D/%7By%7D/%7Bx%7D&zmax=16&zmin=0"
+            ),
+            provider="wms",
+            bottom=True,
+            already_msg=self._t(
+                "USGS 国家地形图底图已在当前工程中。",
+                "USGS National Map Topo is already in the project.",
+                "El mapa USGS National Map Topo ya está en el proyecto.",
+                "La carte USGS National Map Topo est déjà dans le projet.",
+            ),
+            added_msg=self._t(
+                "已在底层加载 USGS 国家地形图 (USGSTopo) 底图。",
+                "Added USGS National Map Topo basemap.",
+                "Mapa base USGS National Map Topo añadido.",
+                "Fond USGS National Map Topo ajouté.",
+            ),
+            failed_msg=self._t(
+                "加载 USGS 国家地形图失败，请检查网络。",
+                "Failed to load USGS National Map Topo basemap.",
+                "Error al cargar el mapa USGS National Map Topo.",
+                "Échec du chargement de la carte USGS National Map Topo.",
+            ),
+        )
+
+    def add_fema_flood_zones(self):
+        return self._add_reference_raster_layer(
+            layer_name="FEMA NFHL Flood Hazard Zones + BFE",
+            uri=(
+                "contextualWMSLegend=0&crs=EPSG:3857&dpiMode=7&featureCount=10&format=image/png"
+                "&layers=12&layers=13&layers=23&styles=default&styles=default&styles=default"
+                "&url=https://hazards.fema.gov/arcgis/services/public/NFHLWMS/MapServer/WMSServer"
+            ),
+            provider="wms",
+            bottom=False,
+            opacity=0.72,
+            fallback_uri="url=https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer",
+            fallback_provider="arcgismapserver",
+            already_msg=self._t(
+                "FEMA NFHL 洪泛区图层已在当前工程中。",
+                "FEMA NFHL Flood Hazard Zones overlay is already in the project.",
+                "La capa FEMA NFHL de zonas de inundación ya está en el proyecto.",
+                "La couche FEMA NFHL des zones inondables est déjà dans le projet.",
+            ),
+            added_msg=self._t(
+                "已叠加 FEMA NFHL 官方洪泛区 + 基准洪水位 (BFE) 图层。",
+                "Added FEMA NFHL Flood Hazard Zones + BFE overlay (official federal WMS).",
+                "Capa FEMA NFHL Zonas de Inundación + BFE añadida.",
+                "Couche FEMA NFHL Zones Inondables + BFE ajoutée.",
+            ),
+            failed_msg=self._t(
+                "加载 FEMA NFHL 洪泛区图层失败，请检查网络连接或稍后重试。",
+                "Failed to load FEMA NFHL Flood Hazard Zones; check network or try again later.",
+                "Error al cargar las zonas de inundación FEMA NFHL.",
+                "Échec du chargement des zones inondables FEMA NFHL.",
+            ),
+        )
 
     def _find_target_vector_layer(self):
         tile_layer = QgsProject.instance().mapLayer(self.tile_layer_id) if self.tile_layer_id else None
@@ -2128,9 +2289,26 @@ class USGSDEMTileFinderPlugin:
                 f"Local cache refreshed ({self._mode_label()}): {found} valid DEM(s) indexed; {shown_local} tile(s) ready in grid.",
             ))
 
-    # ---------------- Terrain derivatives: Hillshade, Clip, Contours, Slope ----------------
+    # ---------------- Terrain derivatives: Hillshade, Clip, Reproject, Elev Units, Contours, Slope ----------------
 
-    def _add_hillshade_for_layer(self, dem_path, base_name):
+    def _raster_center_lat(self, raster_layer):
+        try:
+            if not raster_layer or not raster_layer.isValid():
+                return None
+            crs = raster_layer.crs()
+            center = raster_layer.extent().center()
+            if not crs.isValid():
+                return None
+            if crs.isGeographic():
+                return float(center.y())
+            wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+            tr = QgsCoordinateTransform(crs, wgs84, QgsProject.instance())
+            pt = tr.transform(center)
+            return float(pt.y())
+        except Exception:
+            return None
+
+    def _add_hillshade_for_layer(self, dem_path, base_name, elev_unit=ELEV_UNIT_METERS):
         hs_name = f"{base_name} [Hillshade]"
         for lyr in QgsProject.instance().mapLayers().values():
             if lyr.name() == hs_name:
@@ -2141,8 +2319,14 @@ class USGSDEMTileFinderPlugin:
         try:
             crs = hs_layer.crs()
             is_geo = bool(crs.isValid() and crs.isGeographic())
-            unit_name = str(crs.mapUnits()) if crs.isValid() else ""
-            z_factor = hillshade_z_factor(is_geo, unit_name)
+            unit_name = _crs_unit_name(crs)
+            center_lat = self._raster_center_lat(hs_layer) if is_geo else None
+            z_factor = hillshade_z_factor(
+                is_geo,
+                unit_name,
+                vertical_unit=elev_unit,
+                center_lat=center_lat,
+            )
 
             renderer = QgsHillshadeRenderer(hs_layer.dataProvider(), 1, 315.0, 45.0)
             renderer.setZFactor(z_factor)
@@ -2161,22 +2345,170 @@ class USGSDEMTileFinderPlugin:
         QgsProject.instance().addMapLayer(hs_layer)
         return True
 
-    def _clip_dem_to_target_layer(self, src_dem_path, base_name):
-        """Clip the DEM/VRT to the active Parcel/vector layer extent plus user-configured buffer."""
-        target = self._find_target_vector_layer()
-        if target is None:
-            self._warn(self._t(
-                "未找到可裁剪的目标 Parcel/矢量图层，已导入完整 DEM。",
-                "No target Parcel/vector layer found for clipping; loaded full DEM instead.",
-            ))
+    def _local_metric_crs_for_layer(self, layer):
+        crs = layer.crs()
+        if crs.isValid() and not crs.isGeographic():
+            unit_str = _crs_unit_name(crs)
+            if "meter" in unit_str or "metre" in unit_str:
+                return crs
+        wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+        center = layer.extent().center()
+        if crs.isValid() and crs != wgs84:
+            tr = QgsCoordinateTransform(crs, wgs84, QgsProject.instance())
+            center = tr.transform(center)
+        zone = self._utm_zone_for_lon(center.x())
+        epsg = (32600 + zone) if center.y() >= 0 else (32700 + zone)
+        return QgsCoordinateReferenceSystem(f"EPSG:{epsg}")
+
+    def _build_buffered_mask_gpkg(self, target, dst_crs, buf_m, out_gpkg_path, clip_bounds_dst=None):
+        """Build a dissolved polygonal cutline GeoPackage in dst_crs with accurate metric buffer."""
+        from osgeo import ogr, osr
+
+        feats = (
+            list(target.getSelectedFeatures())
+            if target.selectedFeatureCount() > 0
+            else list(target.getFeatures())
+        )
+        if not feats:
             return None
 
-        dem_layer = QgsRasterLayer(src_dem_path, "__clip_crs_probe__")
-        if not dem_layer.isValid():
-            return None
-        dem_crs = dem_layer.crs()
-        dem_ext = dem_layer.extent()
+        src_crs = target.crs()
+        metric_crs = self._local_metric_crs_for_layer(target) if buf_m > 0 else src_crs
+        to_metric = (
+            QgsCoordinateTransform(src_crs, metric_crs, QgsProject.instance())
+            if src_crs.isValid() and metric_crs.isValid() and src_crs != metric_crs
+            else None
+        )
+        to_dst = (
+            QgsCoordinateTransform(metric_crs, dst_crs, QgsProject.instance())
+            if metric_crs.isValid() and dst_crs.isValid() and metric_crs != dst_crs
+            else None
+        )
 
+        polys = []
+        for feat in feats:
+            geom = feat.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+            g = QgsGeometry(geom)
+            if not g.isGeosValid():
+                g = g.makeValid()
+            if g.isEmpty():
+                continue
+            if to_metric is not None:
+                g.transform(to_metric)
+            if buf_m > 0:
+                g = g.buffer(float(buf_m), 12)
+            if g.isEmpty() or g.type() != QgsWkbTypes.GeometryType.PolygonGeometry:
+                continue
+            if to_dst is not None:
+                g.transform(to_dst)
+            if not g.isGeosValid():
+                g = g.makeValid()
+            if not g.isEmpty():
+                polys.append(g)
+
+        if not polys:
+            return None
+
+        merged = QgsGeometry.unaryUnion(polys) if len(polys) > 1 else polys[0]
+        if merged is None or merged.isEmpty():
+            return None
+        if clip_bounds_dst is not None and not clip_bounds_dst.isEmpty():
+            clipped_geom = merged.intersection(QgsGeometry.fromRect(clip_bounds_dst))
+            if clipped_geom is not None and not clipped_geom.isEmpty():
+                merged = clipped_geom
+
+        srs = osr.SpatialReference()
+        if dst_crs.isValid():
+            srs.ImportFromWkt(dst_crs.toWkt())
+
+        drv = ogr.GetDriverByName("GPKG")
+        if os.path.exists(out_gpkg_path):
+            drv.DeleteDataSource(out_gpkg_path)
+        ds = drv.CreateDataSource(out_gpkg_path)
+        if ds is None:
+            return None
+        lyr = ds.CreateLayer("cutline", srs=srs if dst_crs.isValid() else None, geom_type=ogr.wkbMultiPolygon)
+        ogr_geom = ogr.CreateGeometryFromWkt(merged.asWkt())
+        if ogr_geom is None:
+            ds = None
+            return None
+        if ogr_geom.GetGeometryType() == ogr.wkbPolygon:
+            ogr_geom = ogr.ForceToMultiPolygon(ogr_geom)
+        f = ogr.Feature(lyr.GetLayerDefn())
+        f.SetGeometry(ogr_geom)
+        lyr.CreateFeature(f)
+        f = None
+        ds = None
+        return out_gpkg_path if os.path.exists(out_gpkg_path) else None
+
+    def _convert_dem_to_feet(self, src_path, dst_path):
+        """Convert DEM raster vertical elevation values from meters to international feet strip-by-strip."""
+        try:
+            import numpy as np
+            from osgeo import gdal
+
+            src_ds = gdal.Open(src_path)
+            if src_ds is None:
+                return None
+            xsize = src_ds.RasterXSize
+            ysize = src_ds.RasterYSize
+            src_band = src_ds.GetRasterBand(1)
+            nodata = src_band.GetNoDataValue()
+            nodata_out = float(nodata) if nodata is not None else -9999.0
+
+            drv = gdal.GetDriverByName("GTiff")
+            dst_ds = drv.Create(
+                dst_path,
+                xsize,
+                ysize,
+                1,
+                gdal.GDT_Float32,
+                options=["COMPRESS=DEFLATE", "TILED=YES"],
+            )
+            if dst_ds is None:
+                src_ds = None
+                return None
+
+            dst_ds.SetGeoTransform(src_ds.GetGeoTransform())
+            dst_ds.SetProjection(src_ds.GetProjection())
+            dst_ds.SetMetadataItem("ELEVATION_UNITS", "ft")
+
+            dst_band = dst_ds.GetRasterBand(1)
+            dst_band.SetNoDataValue(nodata_out)
+            dst_band.SetUnitType("ft")
+
+            strip_rows = 1024
+            factor = np.float32(FEET_PER_METER)
+            for y in range(0, ysize, strip_rows):
+                rows = min(strip_rows, ysize - y)
+                arr = src_band.ReadAsArray(0, y, xsize, rows).astype(np.float32, copy=False)
+                if nodata is not None:
+                    mask = np.isnan(arr) | np.isclose(arr, float(nodata), rtol=0.0, atol=1e-5)
+                else:
+                    mask = np.isnan(arr)
+                converted = np.where(mask, np.float32(nodata_out), arr * factor)
+                dst_band.WriteArray(converted, 0, y)
+
+            dst_ds.FlushCache()
+            dst_ds = None
+            src_ds = None
+
+            if os.path.exists(dst_path):
+                chk = QgsRasterLayer(dst_path, "__usgs_feet_validation__")
+                if chk.isValid() and chk.width() > 0 and chk.height() > 0:
+                    return dst_path
+        except Exception as exc:
+            QgsMessageLog.logMessage(
+                f"Elevation unit conversion to feet failed: {exc}",
+                "USGS DEM Tile Finder",
+                Qgis.MessageLevel.Warning,
+            )
+        return None
+
+    def _compute_clip_bounds_in_crs(self, target, dst_crs, dem_crs, dem_ext, buf_m):
+        """Compute buffered target bounding box intersected with DEM extent, expressed in dst_crs."""
         rect = target.boundingBoxOfSelected() if target.selectedFeatureCount() > 0 else target.extent()
         if rect.isNull():
             return None
@@ -2185,7 +2517,6 @@ class USGSDEMTileFinderPlugin:
             tr = QgsCoordinateTransform(target.crs(), dem_crs, QgsProject.instance())
             rect = tr.transformBoundingBox(rect)
 
-        buf_m = float(self.dock.clip_buf_spin.value()) if self.dock else 100.0
         if dem_crs.isValid() and dem_crs.isGeographic():
             lat_rad = math.radians(max(-80.0, min(80.0, rect.center().y())))
             dy = buf_m / METERS_PER_DEGREE_LAT
@@ -2197,7 +2528,7 @@ class USGSDEMTileFinderPlugin:
                 rect.yMaximum() + dy,
             )
         else:
-            unit_str = str(dem_crs.mapUnits()).lower() if dem_crs.isValid() else ""
+            unit_str = _crs_unit_name(dem_crs)
             buf_units = buf_m * FEET_PER_METER if ("foot" in unit_str or "feet" in unit_str) else buf_m
             clip_rect = QgsRectangle(
                 rect.xMinimum() - buf_units,
@@ -2208,47 +2539,168 @@ class USGSDEMTileFinderPlugin:
 
         clip_rect = clip_rect.intersect(dem_ext)
         if clip_rect.isEmpty():
-            self._warn(self._t(
-                "目标地块图层与所选 DEM 没有重叠区域，已跳过裁剪。",
-                "Target Parcel/vector layer does not overlap the DEM; clipping skipped.",
-            ))
             return None
 
-        try:
-            from osgeo import gdal
-            out_dir = self.cache_dir
-            safe_target = self._safe_filename(target.name())[:32]
-            out_path = os.path.join(
-                out_dir,
-                f"{base_name}_{safe_target}_buf{int(buf_m)}m_clipped.tif",
-            )
-            opts = gdal.WarpOptions(
-                outputBounds=(
-                    clip_rect.xMinimum(),
-                    clip_rect.yMinimum(),
-                    clip_rect.xMaximum(),
-                    clip_rect.yMaximum(),
-                ),
-                creationOptions=["COMPRESS=DEFLATE", "TILED=YES"],
-            )
-            ds = gdal.Warp(out_path, src_dem_path, options=opts)
-            if ds is not None:
-                ds.FlushCache()
-                ds = None
-            if os.path.exists(out_path):
-                chk = QgsRasterLayer(out_path, "__usgs_clip_validation__")
-                if chk.isValid() and chk.width() > 0 and chk.height() > 0:
-                    return out_path
-        except Exception as exc:
-            QgsMessageLog.logMessage(f"DEM clip error: {exc}", "USGS DEM Tile Finder", Qgis.MessageLevel.Warning)
-        return None
+        if dst_crs.isValid() and dem_crs.isValid() and dst_crs != dem_crs:
+            tr_dst = QgsCoordinateTransform(dem_crs, dst_crs, QgsProject.instance())
+            return tr_dst.transformBoundingBox(clip_rect)
+        return clip_rect
 
-    def _generate_contours(self, dem_path, base_name):
+    def _prepare_output_dem(self, src_dem_path, base_name):
+        """Apply optional Clip (exact polygon mask or bbox), Project CRS reprojection, and ft elevation conversion."""
+        use_clip = bool(self.dock and self.dock.clip_check.isChecked())
+        clip_mode = self.dock.current_clip_mode() if self.dock else CLIP_MODE_MASK
+        use_reproj = bool(self.dock and self.dock.reproject_check.isChecked())
+        elev_unit = self.dock.current_elev_unit() if self.dock else ELEV_UNIT_METERS
+
+        if not use_clip and not use_reproj and elev_unit == ELEV_UNIT_METERS:
+            return src_dem_path, base_name, ELEV_UNIT_METERS
+
+        dem_layer = QgsRasterLayer(src_dem_path, "__dem_prep_probe__")
+        if not dem_layer.isValid():
+            return src_dem_path, base_name, ELEV_UNIT_METERS
+
+        dem_crs = dem_layer.crs()
+        dem_ext = dem_layer.extent()
+        proj_crs = QgsProject.instance().crs()
+        do_reproj = bool(
+            use_reproj
+            and proj_crs.isValid()
+            and dem_crs.isValid()
+            and proj_crs.authid() != dem_crs.authid()
+        )
+        dst_crs = proj_crs if do_reproj else dem_crs
+
+        target = None
+        if use_clip:
+            target = self._find_target_vector_layer()
+            if target is None:
+                self._warn(self._t(
+                    "未找到可裁剪的目标 Parcel/矢量图层，已跳过裁剪。",
+                    "No target Parcel/vector layer found for clipping; clipping skipped.",
+                    "No se encontró capa vectorial de parcela para recortar; recorte omitido.",
+                    "Aucune couche vectorielle/parcelle trouvée pour le découpage ; ignoré.",
+                ))
+                use_clip = False
+
+        cur_path = src_dem_path
+        cur_base = base_name
+
+        if use_clip or do_reproj:
+            try:
+                from osgeo import gdal
+
+                src_ds = gdal.Open(src_dem_path)
+                src_nodata = src_ds.GetRasterBand(1).GetNoDataValue() if src_ds is not None else None
+                src_ds = None
+                dst_nodata = float(src_nodata) if src_nodata is not None else -9999.0
+
+                buf_m = float(self.dock.clip_buf_spin.value()) if self.dock else 100.0
+                suffix_parts = []
+                warp_kwargs = {
+                    "resampleAlg": gdal.GRA_Bilinear,
+                    "dstNodata": dst_nodata,
+                    "creationOptions": ["COMPRESS=DEFLATE", "TILED=YES"],
+                }
+                if do_reproj:
+                    warp_kwargs["dstSRS"] = dst_crs.toWkt()
+                    crs_tag = self._safe_filename(dst_crs.authid() or "projcrs")
+                    suffix_parts.append(crs_tag)
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    if use_clip and target is not None:
+                        clip_rect = self._compute_clip_bounds_in_crs(target, dst_crs, dem_crs, dem_ext, buf_m)
+                        if clip_rect is None:
+                            self._warn(self._t(
+                                "目标地块图层与所选 DEM 没有重叠区域，已跳过裁剪。",
+                                "Target Parcel/vector layer does not overlap the DEM; clipping skipped.",
+                                "La capa de parcela no se superpone con el DEM; recorte omitido.",
+                                "La couche de parcelle ne chevauche pas le MNT ; découpage ignoré.",
+                            ))
+                            use_clip = False
+                        else:
+                            safe_target = self._safe_filename(target.name())[:28]
+                            used_mask = False
+                            if clip_mode == CLIP_MODE_MASK:
+                                mask_gpkg = os.path.join(tmpdir, "cutline.gpkg")
+                                built = self._build_buffered_mask_gpkg(
+                                    target,
+                                    dst_crs,
+                                    buf_m,
+                                    mask_gpkg,
+                                    clip_bounds_dst=clip_rect,
+                                )
+                                if built:
+                                    warp_kwargs["cutlineDSName"] = built
+                                    warp_kwargs["cropToCutline"] = True
+                                    used_mask = True
+                                    suffix_parts.insert(0, f"{safe_target}_mask_buf{int(buf_m)}m")
+                            if not used_mask:
+                                warp_kwargs["outputBounds"] = (
+                                    clip_rect.xMinimum(),
+                                    clip_rect.yMinimum(),
+                                    clip_rect.xMaximum(),
+                                    clip_rect.yMaximum(),
+                                )
+                                if dst_crs.isValid():
+                                    warp_kwargs["outputBoundsSRS"] = dst_crs.toWkt()
+                                suffix_parts.insert(0, f"{safe_target}_bbox_buf{int(buf_m)}m")
+
+                    if use_clip or do_reproj:
+                        suffix = "_".join(suffix_parts) if suffix_parts else "processed"
+                        out_path = os.path.join(self.cache_dir, f"{base_name}_{suffix}.tif")
+                        opts = gdal.WarpOptions(**warp_kwargs)
+                        ds = gdal.Warp(out_path, src_dem_path, options=opts)
+                        if ds is not None:
+                            ds.FlushCache()
+                            ds = None
+                        if os.path.exists(out_path):
+                            chk = QgsRasterLayer(out_path, "__usgs_warp_validation__")
+                            if chk.isValid() and chk.width() > 0 and chk.height() > 0:
+                                cur_path = out_path
+                                cur_base = os.path.splitext(os.path.basename(out_path))[0]
+            except Exception as exc:
+                QgsMessageLog.logMessage(
+                    f"DEM clip/reproject error: {exc}",
+                    "USGS DEM Tile Finder",
+                    Qgis.MessageLevel.Warning,
+                )
+
+        out_unit = ELEV_UNIT_METERS
+        if elev_unit == ELEV_UNIT_FEET:
+            ft_path = os.path.join(self.cache_dir, f"{cur_base}_ft.tif")
+            converted = self._convert_dem_to_feet(cur_path, ft_path)
+            if converted:
+                cur_path = converted
+                cur_base = os.path.splitext(os.path.basename(converted))[0]
+                out_unit = ELEV_UNIT_FEET
+
+        return cur_path, cur_base, out_unit
+
+    def _clip_dem_to_target_layer(self, src_dem_path, base_name):
+        """Backward-compatible wrapper that clips the DEM/VRT using current dock clip mode + buffer."""
+        if not self.dock:
+            return None
+        prev_clip = self.dock.clip_check.isChecked()
+        prev_reproj = self.dock.reproject_check.isChecked()
+        prev_unit = self.dock.elev_unit_combo.currentIndex()
+        try:
+            self.dock.clip_check.setChecked(True)
+            self.dock.reproject_check.setChecked(False)
+            self.dock.elev_unit_combo.setCurrentIndex(0)
+            out_path, _, _ = self._prepare_output_dem(src_dem_path, base_name)
+            return out_path if out_path != src_dem_path else None
+        finally:
+            self.dock.clip_check.setChecked(prev_clip)
+            self.dock.reproject_check.setChecked(prev_reproj)
+            self.dock.elev_unit_combo.setCurrentIndex(prev_unit)
+
+    def _generate_contours(self, dem_path, base_name, elev_unit=ELEV_UNIT_METERS):
         """Generate contours in feet or meters via GDAL with both ELEV_M and ELEV_FT attributes."""
         if not self.dock:
             return None
         interval_val, unit = self.dock.current_contour_spec()
-        interval_m = contour_interval_meters(interval_val, unit)
+        interval_native = contour_interval_in_dem_units(interval_val, unit, dem_elev_unit=elev_unit)
         tag = f"{interval_val:g}{unit}"
         out_path = os.path.join(self.cache_dir, f"{base_name}_contours_{tag}.gpkg")
 
@@ -2281,26 +2733,35 @@ class USGSDEMTileFinderPlugin:
             layer.CreateField(ogr.FieldDefn("ELEV_M", ogr.OFTReal))
             layer.CreateField(ogr.FieldDefn("ELEV_FT", ogr.OFTReal))
 
+            dem_is_ft = str(elev_unit or ELEV_UNIT_METERS).lower().startswith("f")
+            elev_field_idx = 2 if dem_is_ft else 1
+
             gdal.ContourGenerate(
                 band,
-                float(interval_m),
+                float(interval_native),
                 0.0,
                 [],
                 use_nodata,
                 nodata_val,
                 layer,
                 0,
-                1,
+                elev_field_idx,
             )
 
             layer.StartTransaction()
             layer.ResetReading()
             feat = layer.GetNextFeature()
             while feat is not None:
-                elev_m = feat.GetField("ELEV_M")
-                if elev_m is not None:
-                    feat.SetField("ELEV_FT", round(float(elev_m) * FEET_PER_METER, 2))
-                    layer.SetFeature(feat)
+                if dem_is_ft:
+                    elev_ft = feat.GetField("ELEV_FT")
+                    if elev_ft is not None:
+                        feat.SetField("ELEV_M", round(float(elev_ft) * METERS_PER_FOOT, 3))
+                        layer.SetFeature(feat)
+                else:
+                    elev_m = feat.GetField("ELEV_M")
+                    if elev_m is not None:
+                        feat.SetField("ELEV_FT", round(float(elev_m) * FEET_PER_METER, 2))
+                        layer.SetFeature(feat)
                 feat = layer.GetNextFeature()
             layer.CommitTransaction()
 
@@ -2345,15 +2806,23 @@ class USGSDEMTileFinderPlugin:
             QgsMessageLog.logMessage(f"Contour generation failed: {exc}", "USGS DEM Tile Finder", Qgis.MessageLevel.Warning)
         return None
 
-    def _generate_slope(self, dem_path, base_name):
-        """Generate terrain slope raster in degrees via GDAL DEMProcessing."""
+    def _generate_slope(self, dem_path, base_name, elev_unit=ELEV_UNIT_METERS):
+        """Generate terrain slope raster in degrees via GDAL DEMProcessing with latitude & unit scaling."""
         out_path = os.path.join(self.cache_dir, f"{base_name}_slope.tif")
         try:
             from osgeo import gdal
 
             probe = QgsRasterLayer(dem_path, "__slope_crs_probe__")
-            is_geo = bool(probe.isValid() and probe.crs().isValid() and probe.crs().isGeographic())
-            scale = METERS_PER_DEGREE_LAT if is_geo else 1.0
+            crs = probe.crs() if probe.isValid() else QgsCoordinateReferenceSystem()
+            is_geo = bool(crs.isValid() and crs.isGeographic())
+            unit_name = _crs_unit_name(crs)
+            center_lat = self._raster_center_lat(probe) if is_geo else None
+            scale = slope_scale(
+                is_geo,
+                horizontal_unit=unit_name,
+                vertical_unit=elev_unit,
+                center_lat=center_lat,
+            )
 
             ds = gdal.DEMProcessing(
                 out_path,
@@ -2374,15 +2843,15 @@ class USGSDEMTileFinderPlugin:
             QgsMessageLog.logMessage(f"Slope generation failed: {exc}", "USGS DEM Tile Finder", Qgis.MessageLevel.Warning)
         return None
 
-    def _apply_terrain_derivatives(self, dem_path, base_name):
+    def _apply_terrain_derivatives(self, dem_path, base_name, elev_unit=ELEV_UNIT_METERS):
         if not self.dock:
             return
         if self.dock.hillshade_check.isChecked():
-            self._add_hillshade_for_layer(dem_path, base_name)
+            self._add_hillshade_for_layer(dem_path, base_name, elev_unit=elev_unit)
         if self.dock.contour_check.isChecked():
-            self._generate_contours(dem_path, base_name)
+            self._generate_contours(dem_path, base_name, elev_unit=elev_unit)
         if self.dock.slope_check.isChecked():
-            self._generate_slope(dem_path, base_name)
+            self._generate_slope(dem_path, base_name, elev_unit=elev_unit)
 
     def _import_tile_set(self, tiles):
         self.scan_local_cache(auto_import=False)
@@ -2405,7 +2874,6 @@ class USGSDEMTileFinderPlugin:
             return 0, 0, missing
 
         use_vrt = bool(self.dock and self.dock.build_vrt_check.isChecked() and len(valid_paths) >= 2)
-        use_clip = bool(self.dock and self.dock.clip_check.isChecked())
 
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
@@ -2419,35 +2887,25 @@ class USGSDEMTileFinderPlugin:
                         ds.FlushCache()
                         ds = None
                     if os.path.exists(vrt_path):
-                        target_path = vrt_path
-                        target_base = os.path.splitext(vrt_name)[0]
-                        if use_clip:
-                            clipped = self._clip_dem_to_target_layer(vrt_path, target_base)
-                            if clipped:
-                                target_path = clipped
-                                target_base = os.path.splitext(os.path.basename(clipped))[0]
+                        vrt_base = os.path.splitext(vrt_name)[0]
+                        target_path, target_base, elev_unit = self._prepare_output_dem(vrt_path, vrt_base)
                         if self._add_raster_if_needed(target_path):
                             imported = 1
                         else:
                             already = 1
-                        self._apply_terrain_derivatives(target_path, target_base)
+                        self._apply_terrain_derivatives(target_path, target_base, elev_unit=elev_unit)
                         return imported, already, missing
                 except Exception as exc:
                     QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
 
             for path in valid_paths:
-                target_path = path
-                target_base = os.path.splitext(os.path.basename(path))[0]
-                if use_clip:
-                    clipped = self._clip_dem_to_target_layer(path, target_base)
-                    if clipped:
-                        target_path = clipped
-                        target_base = os.path.splitext(os.path.basename(clipped))[0]
+                src_base = os.path.splitext(os.path.basename(path))[0]
+                target_path, target_base, elev_unit = self._prepare_output_dem(path, src_base)
                 if self._add_raster_if_needed(target_path):
                     imported += 1
                 else:
                     already += 1
-                self._apply_terrain_derivatives(target_path, target_base)
+                self._apply_terrain_derivatives(target_path, target_base, elev_unit=elev_unit)
         finally:
             QApplication.restoreOverrideCursor()
 

@@ -3,14 +3,18 @@
 from qgis.PyQt.QtCore import Qt, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
-    QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QAction, QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QSpinBox, QCheckBox, QComboBox, QTableWidget, QHeaderView,
     QTextBrowser, QAbstractItemView, QGroupBox, QProgressBar, QSizePolicy,
-    QLineEdit, QScrollArea, QFrame
+    QLineEdit, QScrollArea, QFrame, QMenu
 )
 
 from .core_logic import (
+    CLIP_MODE_BBOX,
+    CLIP_MODE_MASK,
     CONTOUR_PRESETS,
+    ELEV_UNIT_FEET,
+    ELEV_UNIT_METERS,
     MODE_AUTO,
     MODE_USGS_10M,
     MODE_USGS_1M,
@@ -26,8 +30,12 @@ LANGUAGES = [
 
 UI_TEXTS = {
     "en": {
-        "basemap_btn": "Satellite Basemap",
-        "basemap_tip": "Add Esri World Imagery satellite basemap to the bottom of the layer tree.",
+        "basemap_btn": "Layers",
+        "basemap_tip": "Add US reference basemaps (Esri Satellite, USGS Relief/Topo) or FEMA NFHL Flood Hazard Zones.",
+        "layer_esri_sat": "Esri World Imagery (Satellite)",
+        "layer_usgs_relief": "USGS 3DEP Shaded Relief",
+        "layer_usgs_topo": "USGS National Map Topo",
+        "layer_fema_nfhl": "FEMA NFHL Flood Hazard Zones + BFE",
         "best_size": "Best Size",
         "best_size_tip": "Restore recommended right-dock width and tile list height.",
         "float_win": "Float",
@@ -78,9 +86,21 @@ UI_TEXTS = {
         "clean_part": "Clean Incomplete Files",
         "build_vrt": "Merge multiple tiles into seamless VRT mosaic",
         "hillshade": "Auto-generate multidirectional Hillshade (Multiply blend)",
-        "clip_check": "Clip DEM to Parcel / Layer",
-        "clip_buf_label": "Buffer:",
-        "clip_tip": "Clip imported DEM/VRT to the active Parcel/vector layer extent plus buffer.",
+        "clip_check": "Clip DEM:",
+        "clip_buf_label": "Buf:",
+        "clip_tip": "Clip imported DEM/VRT using exact polygon mask (NoData outside) or bounding box plus buffer.",
+        "clip_modes": [
+            ("Polygon Mask", CLIP_MODE_MASK),
+            ("Bounding Box", CLIP_MODE_BBOX),
+        ],
+        "reproject_check": "Match Project CRS",
+        "reproject_tip": "Reproject output DEM to the current QGIS project CRS (e.g. State Plane) in a single bilinear warp.",
+        "elev_unit_label": "Elev:",
+        "elev_unit_tip": "Keep native USGS meters or convert DEM raster elevation values to US feet (ft).",
+        "elev_units": [
+            ("Meters (m)", ELEV_UNIT_METERS),
+            ("US Feet (ft)", ELEV_UNIT_FEET),
+        ],
         "contour_check": "Contours:",
         "contour_tip": "Generate elevation contours (supports US feet and meters) directly via GDAL.",
         "slope_check": "Slope (°)",
@@ -103,8 +123,12 @@ UI_TEXTS = {
         ],
     },
     "zh": {
-        "basemap_btn": "卫星底图",
-        "basemap_tip": "在图层树最底层一键加载 Esri 高清卫星底图。",
+        "basemap_btn": "参考图层",
+        "basemap_tip": "一键加载美国参考底图（Esri 卫星 / USGS 地形阴影 / Topo）或 FEMA NFHL 官方洪泛区图层。",
+        "layer_esri_sat": "Esri 高清卫星底图 (Satellite)",
+        "layer_usgs_relief": "USGS 3DEP 山体阴影底图",
+        "layer_usgs_topo": "USGS 国家地形图 (Topo)",
+        "layer_fema_nfhl": "FEMA NFHL 洪泛区 + 基准洪水位 (BFE)",
         "best_size": "最佳尺寸",
         "best_size_tip": "恢复推荐右侧停靠宽度和区块列表高度。",
         "float_win": "浮动",
@@ -154,9 +178,21 @@ UI_TEXTS = {
         "clean_part": "清理未完成文件",
         "build_vrt": "多瓦片自动无缝拼接为单图层 (VRT)",
         "hillshade": "自动生成多方向山体阴影 (Multiply 叠加)",
-        "clip_check": "按当前地块/图层裁剪 DEM",
+        "clip_check": "裁剪 DEM：",
         "clip_buf_label": "外扩：",
-        "clip_tip": "导入时自动按当前地块或矢量图层外包框（含外扩缓冲）裁剪出轻量 DEM。",
+        "clip_tip": "按目标地块/流域图层的精确多边形掩膜（外部设 NoData）或外包框裁剪 DEM。",
+        "clip_modes": [
+            ("多边形精确裁剪", CLIP_MODE_MASK),
+            ("矩形外包框", CLIP_MODE_BBOX),
+        ],
+        "reproject_check": "对齐项目坐标系",
+        "reproject_tip": "导出时自动将 DEM 重投影到当前 QGIS 工程坐标系（如 State Plane），双线性重采样。",
+        "elev_unit_label": "高程：",
+        "elev_unit_tip": "保持 USGS 原始米制，或将栅格像元高程转换为美国工程常用英尺 (ft)。",
+        "elev_units": [
+            ("米 (m)", ELEV_UNIT_METERS),
+            ("英尺 (ft)", ELEV_UNIT_FEET),
+        ],
         "contour_check": "生成等高线：",
         "contour_tip": "直接通过 GDAL 生成等高线矢量图层，支持美国工程常用英尺 (ft) 与米 (m)。",
         "slope_check": "坡度图 (°)",
@@ -179,8 +215,12 @@ UI_TEXTS = {
         ],
     },
     "es": {
-        "basemap_btn": "Mapa base",
-        "basemap_tip": "Añadir imagen satelital Esri World Imagery al fondo de las capas.",
+        "basemap_btn": "Capas",
+        "basemap_tip": "Añadir mapas base de EE. UU. (Esri, USGS Relieve/Topo) o Zonas de Inundación FEMA NFHL.",
+        "layer_esri_sat": "Esri World Imagery (Satélite)",
+        "layer_usgs_relief": "USGS 3DEP Relieve Sombreado",
+        "layer_usgs_topo": "USGS National Map Topo",
+        "layer_fema_nfhl": "FEMA NFHL Zonas de Inundación + BFE",
         "best_size": "Tamaño",
         "best_size_tip": "Restaurar el ancho del panel y la altura de la lista recomendados.",
         "float_win": "Flotar",
@@ -230,9 +270,21 @@ UI_TEXTS = {
         "clean_part": "Limpiar incompletos",
         "build_vrt": "Unir múltiples celdas en mosaico VRT continuo",
         "hillshade": "Generar sombreado multidireccional (modo Multiplicar)",
-        "clip_check": "Recortar DEM a Parcela / Capa",
-        "clip_buf_label": "Buffer:",
-        "clip_tip": "Recortar el DEM/VRT importado a la extensión de la capa vectorial activa más buffer.",
+        "clip_check": "Recortar:",
+        "clip_buf_label": "Buf:",
+        "clip_tip": "Recortar el DEM/VRT con máscara poligonal exacta (NoData exterior) o caja delimitadora + buffer.",
+        "clip_modes": [
+            ("Máscara Polígono", CLIP_MODE_MASK),
+            ("Caja (BBox)", CLIP_MODE_BBOX),
+        ],
+        "reproject_check": "Usar SRC del proyecto",
+        "reproject_tip": "Reproyectar el DEM al SRC actual del proyecto QGIS (ej. State Plane) con remuestreo bilineal.",
+        "elev_unit_label": "Elev:",
+        "elev_unit_tip": "Mantener metros nativos de USGS o convertir los valores de elevación del ráster a pies (ft).",
+        "elev_units": [
+            ("Metros (m)", ELEV_UNIT_METERS),
+            ("Pies (ft)", ELEV_UNIT_FEET),
+        ],
         "contour_check": "Curvas de nivel:",
         "contour_tip": "Generar curvas de nivel en pies (ft) o metros (m) mediante GDAL.",
         "slope_check": "Pendiente (°)",
@@ -255,8 +307,12 @@ UI_TEXTS = {
         ],
     },
     "fr": {
-        "basemap_btn": "Fond carte",
-        "basemap_tip": "Ajouter l'imagerie satellite Esri World Imagery en fond de carte.",
+        "basemap_btn": "Couches",
+        "basemap_tip": "Ajouter des fonds de carte US (Esri, USGS Relief/Topo) ou les zones inondables FEMA NFHL.",
+        "layer_esri_sat": "Esri World Imagery (Satellite)",
+        "layer_usgs_relief": "USGS 3DEP Relief Ombré",
+        "layer_usgs_topo": "USGS National Map Topo",
+        "layer_fema_nfhl": "FEMA NFHL Zones Inondables + BFE",
         "best_size": "Taille",
         "best_size_tip": "Restaurer la largeur du panneau et la hauteur de liste recommandées.",
         "float_win": "Flotter",
@@ -306,9 +362,21 @@ UI_TEXTS = {
         "clean_part": "Nettoyer fichiers incomplets",
         "build_vrt": "Fusionner plusieurs dalles en mosaïque VRT continue",
         "hillshade": "Générer un ombrage multidirectionnel (mode Produit)",
-        "clip_check": "Découper DEM sur Parcelle / Couche",
-        "clip_buf_label": "Tampon :",
-        "clip_tip": "Découper le MNT/VRT importé selon l'emprise de la couche vectorielle active + tampon.",
+        "clip_check": "Découper :",
+        "clip_buf_label": "Tamp. :",
+        "clip_tip": "Découper le MNT/VRT par masque polygonal exact (NoData externe) ou emprise + tampon.",
+        "clip_modes": [
+            ("Masque Polygone", CLIP_MODE_MASK),
+            ("Emprise (BBox)", CLIP_MODE_BBOX),
+        ],
+        "reproject_check": "Aligner SCR projet",
+        "reproject_tip": "Reprojeter le MNT vers le SCR actuel du projet QGIS (ex. State Plane) par interpolation bilinéaire.",
+        "elev_unit_label": "Alti :",
+        "elev_unit_tip": "Conserver les mètres USGS natifs ou convertir les altitudes du raster en pieds US (ft).",
+        "elev_units": [
+            ("Mètres (m)", ELEV_UNIT_METERS),
+            ("Pieds (ft)", ELEV_UNIT_FEET),
+        ],
         "contour_check": "Courbes :",
         "contour_tip": "Générer des courbes de niveau en pieds (ft) ou mètres (m) via GDAL.",
         "slope_check": "Pente (°)",
@@ -389,10 +457,22 @@ class FinderDock(QDockWidget):
         top_row1.addWidget(self.lang_combo)
         layout.addLayout(top_row1)
 
-        # Header Row 2: Workspace buttons
+        # Header Row 2: Workspace & Reference Layer Menu buttons
         top_row2 = QHBoxLayout()
         top_row2.setSpacing(5)
-        self.basemap_btn = QPushButton("Satellite Basemap")
+        self.basemap_btn = QPushButton("Layers")
+        self.basemap_menu = QMenu(self)
+        self.act_basemap_esri = QAction(self)
+        self.act_basemap_usgs_relief = QAction(self)
+        self.act_basemap_usgs_topo = QAction(self)
+        self.act_overlay_fema = QAction(self)
+        self.basemap_menu.addAction(self.act_basemap_esri)
+        self.basemap_menu.addAction(self.act_basemap_usgs_relief)
+        self.basemap_menu.addAction(self.act_basemap_usgs_topo)
+        self.basemap_menu.addSeparator()
+        self.basemap_menu.addAction(self.act_overlay_fema)
+        self.basemap_btn.setMenu(self.basemap_menu)
+
         self.best_size_btn = QPushButton("Best Size")
         self.float_btn = QPushButton("Float")
         for b in (self.basemap_btn, self.best_size_btn, self.float_btn):
@@ -580,6 +660,9 @@ class FinderDock(QDockWidget):
         clip_row.setSpacing(4)
         self.clip_check = QCheckBox()
         self.clip_check.setChecked(False)
+        self.clip_mode_combo = QComboBox()
+        self._populate_clip_mode_combo("en")
+        self.clip_mode_combo.setEnabled(False)
         self.clip_buf_label = QLabel()
         self.clip_buf_spin = QSpinBox()
         self.clip_buf_spin.setRange(0, 5000)
@@ -587,12 +670,27 @@ class FinderDock(QDockWidget):
         self.clip_buf_spin.setValue(100)
         self.clip_buf_spin.setSuffix(" m")
         self.clip_buf_spin.setEnabled(False)
+        self.clip_check.toggled.connect(self.clip_mode_combo.setEnabled)
         self.clip_check.toggled.connect(self.clip_buf_spin.setEnabled)
         clip_row.addWidget(self.clip_check)
+        clip_row.addWidget(self.clip_mode_combo)
         clip_row.addStretch(1)
         clip_row.addWidget(self.clip_buf_label)
         clip_row.addWidget(self.clip_buf_spin)
         s3.addLayout(clip_row)
+
+        output_opts_row = QHBoxLayout()
+        output_opts_row.setSpacing(4)
+        self.reproject_check = QCheckBox()
+        self.reproject_check.setChecked(False)
+        self.elev_unit_label = QLabel()
+        self.elev_unit_combo = QComboBox()
+        self._populate_elev_unit_combo("en")
+        output_opts_row.addWidget(self.reproject_check)
+        output_opts_row.addStretch(1)
+        output_opts_row.addWidget(self.elev_unit_label)
+        output_opts_row.addWidget(self.elev_unit_combo)
+        s3.addLayout(output_opts_row)
 
         terrain_row = QHBoxLayout()
         terrain_row.setSpacing(5)
@@ -696,8 +794,34 @@ class FinderDock(QDockWidget):
         self.source_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.source_combo.blockSignals(False)
 
+    def _populate_clip_mode_combo(self, lang="en"):
+        current = self.clip_mode_combo.currentData() if self.clip_mode_combo.count() else CLIP_MODE_MASK
+        self.clip_mode_combo.blockSignals(True)
+        self.clip_mode_combo.clear()
+        for label, code in UI_TEXTS.get(lang, UI_TEXTS["en"])["clip_modes"]:
+            self.clip_mode_combo.addItem(label, code)
+        idx = self.clip_mode_combo.findData(current)
+        self.clip_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.clip_mode_combo.blockSignals(False)
+
+    def _populate_elev_unit_combo(self, lang="en"):
+        current = self.elev_unit_combo.currentData() if self.elev_unit_combo.count() else ELEV_UNIT_METERS
+        self.elev_unit_combo.blockSignals(True)
+        self.elev_unit_combo.clear()
+        for label, code in UI_TEXTS.get(lang, UI_TEXTS["en"])["elev_units"]:
+            self.elev_unit_combo.addItem(label, code)
+        idx = self.elev_unit_combo.findData(current)
+        self.elev_unit_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.elev_unit_combo.blockSignals(False)
+
     def current_source_mode(self):
         return self.source_combo.currentData() or MODE_AUTO
+
+    def current_clip_mode(self):
+        return self.clip_mode_combo.currentData() or CLIP_MODE_MASK
+
+    def current_elev_unit(self):
+        return self.elev_unit_combo.currentData() or ELEV_UNIT_METERS
 
     def current_contour_spec(self):
         data = self.contour_combo.currentData()
@@ -750,6 +874,10 @@ class FinderDock(QDockWidget):
 
         self.basemap_btn.setText(self._t("basemap_btn"))
         self.basemap_btn.setToolTip(self._t("basemap_tip"))
+        self.act_basemap_esri.setText(self._t("layer_esri_sat"))
+        self.act_basemap_usgs_relief.setText(self._t("layer_usgs_relief"))
+        self.act_basemap_usgs_topo.setText(self._t("layer_usgs_topo"))
+        self.act_overlay_fema.setText(self._t("layer_fema_nfhl"))
         self.best_size_btn.setText(self._t("best_size"))
         self.best_size_btn.setToolTip(self._t("best_size_tip"))
         self.float_btn.setText(self._t("dock_win") if self.isFloating() else self._t("float_win"))
@@ -805,7 +933,14 @@ class FinderDock(QDockWidget):
         self.hillshade_check.setText(self._t("hillshade"))
         self.clip_check.setText(self._t("clip_check"))
         self.clip_check.setToolTip(self._t("clip_tip"))
+        self._populate_clip_mode_combo(lang)
+        self.clip_mode_combo.setToolTip(self._t("clip_tip"))
         self.clip_buf_label.setText(self._t("clip_buf_label"))
+        self.reproject_check.setText(self._t("reproject_check"))
+        self.reproject_check.setToolTip(self._t("reproject_tip"))
+        self.elev_unit_label.setText(self._t("elev_unit_label"))
+        self._populate_elev_unit_combo(lang)
+        self.elev_unit_combo.setToolTip(self._t("elev_unit_tip"))
         self.contour_check.setText(self._t("contour_check"))
         self.contour_check.setToolTip(self._t("contour_tip"))
         self.slope_check.setText(self._t("slope_check"))
