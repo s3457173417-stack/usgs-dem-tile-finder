@@ -75,7 +75,7 @@ jobs:
               "- One-click reference layers menu: Esri Satellite, USGS 3DEP Shaded Relief, USGS Topo, and official FEMA NFHL Flood Hazard Zones + BFE overlay",
               "- Seamless GDAL VRT mosaic, auto contours (`ft`/`m`), multidirectional Multiply-blend Hillshade & latitude/unit-corrected Slope raster",
               "- QGIS 3.28 – 4.99 ready (PyQt6/Qt6 compatible) and 100% pass rate on QGIS official Security Scan (Bandit)",
-              "- 4-language UI (`English`, `简体中文`, `Español`, `Français`) and optional Ko-fi support link",
+              "- 11-language UI (`English`, `简体中文`, `繁體中文`, `Español`, `Français`, `Deutsch`, `Português`, `日本語`, `한국어`, `Italiano`, `Русский`) and optional Ko-fi support link",
           ])
           Path("release_notes.md").write_text(notes, encoding="utf-8")
           print(f"Created {out_zip} ({out_zip.stat().st_size} bytes)")

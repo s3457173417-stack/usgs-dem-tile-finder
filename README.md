@@ -1,4 +1,4 @@
-# <img src="icon.png" width="38" height="38" align="absmiddle" alt="USGS DEM Tile Finder Logo" /> USGS 3DEP DEM Tile Finder for QGIS (`v0.6.1`)
+# <img src="icon.png" width="38" height="38" align="absmiddle" alt="USGS DEM Tile Finder Logo" /> USGS 3DEP DEM Tile Finder for QGIS (`v0.6.2`)
 
 [![QGIS Plugin](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.latest_version&label=QGIS%20Plugin&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
 [![QGIS Downloads](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.downloads&label=QGIS%20Downloads&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
@@ -7,13 +7,17 @@
 [![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)](LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20Me%20a%20Coffee%20☕-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/susnzhe)
 
-Nationwide US **USGS 3DEP Digital Elevation Model (DEM)** toolkit for QGIS (`1m`, `10m 1/3 arc-sec`, and `30m 1 arc-sec`) with US address/coordinate locator, automatic resolution fallback, active Parcel/vector layer detection, **exact Polygon Mask clipping (+ metric buffer)**, optional **Project CRS reprojection & US Feet (`ft`) elevation export**, **one-click FEMA NFHL Flood Hazard Zones + USGS basemaps**, historical LiDAR version switching, queued concurrent downloads with auto-retry, seamless VRT mosaic, elevation contours (`ft` / `m`), multidirectional Multiply-blend Hillshade, latitude/unit-corrected Slope raster, and a 4-language UI (`English` default, `简体中文`, `Español`, `Français`).
+Nationwide US **USGS 3DEP Digital Elevation Model (DEM)** toolkit for QGIS (`1m`, `10m 1/3 arc-sec`, and `30m 1 arc-sec`) with US address/coordinate locator, automatic resolution fallback, active Parcel/vector layer detection, **exact Polygon Mask clipping (+ metric buffer)**, optional **Project CRS reprojection & US Feet (`ft`) elevation export**, **one-click FEMA NFHL Flood Hazard Zones + USGS basemaps**, historical LiDAR version switching, queued concurrent downloads with auto-retry, seamless VRT mosaic, elevation contours (`ft` / `m`), multidirectional Multiply-blend Hillshade, latitude/unit-corrected Slope raster, and an **11-language UI** (`English` default, `简体中文`, `繁體中文`, `Español`, `Français`, `Deutsch`, `Português`, `日本語`, `한국어`, `Italiano`, `Русский`).
 
 > ☕ **Support / 赞赏支持**: If this plugin saved you time on your GIS, surveying, or civil/hydrology projects, feel free to [Buy Me a Coffee on Ko-fi (https://ko-fi.com/susnzhe)](https://ko-fi.com/susnzhe)!
 >
 > 💬 **Feedback & Feature Requests / 欢迎大家反馈**: Found a bug, have workflow suggestions, or want new features? Everyone is warmly welcome to share feedback in [**GitHub Discussions**](https://github.com/s3457173417-stack/usgs-dem-tile-finder/discussions) or open a [**GitHub Issue**](https://github.com/s3457173417-stack/usgs-dem-tile-finder/issues) — 非常欢迎大家在讨论区留言交流、反馈使用问题或提出新功能建议！
 
 ---
+
+## What's New in `v0.6.2`
+
+- **11-Language International UI**: Added dedicated `i18n.py` localization supporting **11 languages** (`English` default, `简体中文`, `繁體中文`, `Español`, `Français`, `Deutsch`, `Português`, `日本語`, `한국어`, `Italiano`, `Русский`), verified across all menus, tooltips, combo boxes, and dock panels in QGIS 3.44.10 LTR with zero text truncation or cross-language leaks.
 
 ## What's New in `v0.6.1`
 

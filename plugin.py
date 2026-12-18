@@ -87,9 +87,10 @@ from .core_logic import (
     tile_name,
 )
 from .dock import FinderDock
+from .i18n import SUPPORTED_LANG_CODES, SUPPORTED_LANG_SET, TERM_PACKS, translate_text
 
 
-PLUGIN_VERSION = "0.6.1"
+PLUGIN_VERSION = "0.6.2"
 API_URL = "https://tnmaccess.nationalmap.gov/api/v1/products"
 ARCGIS_GEOCODER_URL = (
     "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates"
@@ -176,7 +177,7 @@ class USGSDEMTileFinderPlugin:
 
         self.settings = QSettings()
         self.lang = self.settings.value("USGSDEMTileFinder/ui_lang", "en", type=str)
-        if self.lang not in ("en", "zh", "es", "fr"):
+        if self.lang not in SUPPORTED_LANG_SET:
             self.lang = "en"
         default_cache = str(Path.home() / "Documents" / "USGS_DEM")
         self.cache_dir = self.settings.value(
@@ -274,20 +275,14 @@ class USGSDEMTileFinderPlugin:
     # ---------------- Language ----------------
 
     def _t(self, zh, en, es="", fr=""):
-        """4-language selector: Spanish/French fall back to English (never Chinese)."""
-        if self.lang == "zh":
-            return zh
-        if self.lang == "es":
-            return es or en
-        if self.lang == "fr":
-            return fr or en
-        return en
+        """11-language selector with safe English fallback (never leaks Chinese)."""
+        return translate_text(self.lang, zh, en, es=es, fr=fr)
 
     def _on_language_changed(self, _idx=0):
         if not self.dock:
             return
         lang = self.dock.lang_combo.currentData() or "en"
-        self.lang = lang
+        self.lang = lang if lang in SUPPORTED_LANG_SET else "en"
         self.settings.setValue("USGSDEMTileFinder/ui_lang", self.lang)
         self.dock.set_language(self.lang)
         if self.display_tiles:
@@ -298,7 +293,7 @@ class USGSDEMTileFinderPlugin:
             self.update_details()
 
     def toggle_language(self):
-        order = ["en", "zh", "es", "fr"]
+        order = SUPPORTED_LANG_CODES
         nxt = order[(order.index(self.lang) + 1) % len(order)] if self.lang in order else "en"
         self.lang = nxt
         self.settings.setValue("USGSDEMTileFinder/ui_lang", self.lang)
@@ -312,126 +307,8 @@ class USGSDEMTileFinderPlugin:
             self.update_details()
 
     def _tr(self, key):
-        packs = {
-            "en": {
-                "center": "Center",
-                "north": "North",
-                "south": "South",
-                "east": "East",
-                "west": "West",
-                "northeast": "Northeast",
-                "northwest": "Northwest",
-                "southeast": "Southeast",
-                "southwest": "Southwest",
-                "required": "Required",
-                "neighbor": "Neighbor",
-                "available": "Downloadable",
-                "products_no_url": "Version found, no URL",
-                "not_queried": "Not queried",
-                "queried": "Queried",
-                "api_failed": "API failed",
-                "versions": "Available versions",
-                "recommended": "★ Selected",
-                "full_name": "Full name",
-                "published": "Published",
-                "updated": "Updated",
-                "size_label": "File size",
-                "direct_download": "Direct download",
-                "metadata": "Metadata / Info",
-                "no_product": "No matching USGS DEM product was found for this tile, or the API has not been queried yet.",
-                "utm_zone": "UTM Zone",
-                "tile_detail": "Selected tile details",
-            },
-            "zh": {
-                "center": "中心",
-                "north": "北",
-                "south": "南",
-                "east": "东",
-                "west": "西",
-                "northeast": "东北",
-                "northwest": "西北",
-                "southeast": "东南",
-                "southwest": "西南",
-                "required": "必须下载",
-                "neighbor": "周边参考",
-                "available": "可下载",
-                "products_no_url": "有版本但无下载URL",
-                "not_queried": "未查询",
-                "queried": "已查询",
-                "api_failed": "API查询失败",
-                "versions": "可用版本",
-                "recommended": "★ 当前选用",
-                "full_name": "完整名称",
-                "published": "发布",
-                "updated": "更新",
-                "size_label": "文件大小",
-                "direct_download": "直接下载",
-                "metadata": "元数据/信息",
-                "no_product": "当前瓦片没有匹配到 USGS DEM 产品，或尚未执行 API 查询。",
-                "utm_zone": "UTM Zone",
-                "tile_detail": "选中瓦片详情",
-            },
-            "es": {
-                "center": "Centro",
-                "north": "Norte",
-                "south": "Sur",
-                "east": "Este",
-                "west": "Oeste",
-                "northeast": "Noreste",
-                "northwest": "Noroeste",
-                "southeast": "Sureste",
-                "southwest": "Suroeste",
-                "required": "Requerido",
-                "neighbor": "Vecino",
-                "available": "Descargable",
-                "products_no_url": "Sin URL",
-                "not_queried": "No consultado",
-                "queried": "Consultado",
-                "api_failed": "Fallo API",
-                "versions": "Versiones disponibles",
-                "recommended": "★ Seleccionado",
-                "full_name": "Nombre completo",
-                "published": "Publicado",
-                "updated": "Actualizado",
-                "size_label": "Tamaño",
-                "direct_download": "Descarga directa",
-                "metadata": "Metadatos / Info",
-                "no_product": "No se encontró ningún producto USGS DEM para esta celda o aún no se ha consultado la API.",
-                "utm_zone": "Zona UTM",
-                "tile_detail": "Detalles de celda",
-            },
-            "fr": {
-                "center": "Centre",
-                "north": "Nord",
-                "south": "Sud",
-                "east": "Est",
-                "west": "Ouest",
-                "northeast": "Nord-Est",
-                "northwest": "Nord-Ouest",
-                "southeast": "Sud-Est",
-                "southwest": "Sud-Ouest",
-                "required": "Requis",
-                "neighbor": "Voisin",
-                "available": "Téléchargeable",
-                "products_no_url": "Sans URL",
-                "not_queried": "Non interrogé",
-                "queried": "Interrogé",
-                "api_failed": "Échec API",
-                "versions": "Versions disponibles",
-                "recommended": "★ Sélectionné",
-                "full_name": "Nom complet",
-                "published": "Publié",
-                "updated": "Mis à jour",
-                "size_label": "Taille",
-                "direct_download": "Téléchargement direct",
-                "metadata": "Métadonnées / Info",
-                "no_product": "Aucun produit USGS DEM trouvé pour cette dalle, ou l'API n'a pas encore été interrogée.",
-                "utm_zone": "Zone UTM",
-                "tile_detail": "Détails de la dalle",
-            },
-        }
-        pack = packs.get(self.lang, packs["en"])
-        return pack.get(key, packs["en"].get(key, key))
+        pack = TERM_PACKS.get(self.lang, TERM_PACKS["en"])
+        return pack.get(key, TERM_PACKS["en"].get(key, key))
 
     def _mode_label(self, mode=None):
         m = mode or self.active_mode

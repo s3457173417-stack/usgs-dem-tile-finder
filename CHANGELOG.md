@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2
+
+- Expanded UI localization to **11 languages** (`English` default, `简体中文`, `繁體中文`, `Español`, `Français`, `Deutsch`, `Português`, `日本語`, `한국어`, `Italiano`, `Русский`) via a clean dedicated `i18n.py` module, audited in QGIS 3.44.10 LTR with zero text leaks and zero clipped controls.
+
 ## 0.6.1
 
 - Added automatic USGS TNMAccess 504 Gateway Timeout fallback retry (automatically retries with tighter required-tile bbox when multi-tile metro queries time out);
