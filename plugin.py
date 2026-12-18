@@ -7,7 +7,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from qgis.PyQt.QtCore import Qt, QUrl, QUrlQuery, QSettings
+from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QUrlQuery, QSettings
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon, QPainter
 from qgis.PyQt.QtNetwork import QNetworkRequest, QNetworkReply
 from qgis.PyQt.QtWidgets import (
@@ -89,7 +89,7 @@ from .core_logic import (
 from .dock import FinderDock
 
 
-PLUGIN_VERSION = "0.6.0"
+PLUGIN_VERSION = "0.6.1"
 API_URL = "https://tnmaccess.nationalmap.gov/api/v1/products"
 ARCGIS_GEOCODER_URL = (
     "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates"
@@ -860,16 +860,16 @@ class USGSDEMTileFinderPlugin:
     def add_fema_flood_zones(self):
         return self._add_reference_raster_layer(
             layer_name="FEMA NFHL Flood Hazard Zones + BFE",
-            uri=(
+            uri="url=https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer",
+            provider="arcgismapserver",
+            bottom=False,
+            opacity=0.72,
+            fallback_uri=(
                 "contextualWMSLegend=0&crs=EPSG:3857&dpiMode=7&featureCount=10&format=image/png"
                 "&layers=12&layers=13&layers=23&styles=default&styles=default&styles=default"
                 "&url=https://hazards.fema.gov/arcgis/services/public/NFHLWMS/MapServer/WMSServer"
             ),
-            provider="wms",
-            bottom=False,
-            opacity=0.72,
-            fallback_uri="url=https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer",
-            fallback_provider="arcgismapserver",
+            fallback_provider="wms",
             already_msg=self._t(
                 "FEMA NFHL 洪泛区图层已在当前工程中。",
                 "FEMA NFHL Flood Hazard Zones overlay is already in the project.",
@@ -878,7 +878,7 @@ class USGSDEMTileFinderPlugin:
             ),
             added_msg=self._t(
                 "已叠加 FEMA NFHL 官方洪泛区 + 基准洪水位 (BFE) 图层。",
-                "Added FEMA NFHL Flood Hazard Zones + BFE overlay (official federal WMS).",
+                "Added FEMA NFHL Flood Hazard Zones + BFE overlay (official federal service).",
                 "Capa FEMA NFHL Zonas de Inundación + BFE añadida.",
                 "Couche FEMA NFHL Zones Inondables + BFE ajoutée.",
             ),
@@ -1151,6 +1151,23 @@ class USGSDEMTileFinderPlugin:
 
     # ---------------- USGS API ----------------
 
+    def _fetch_tnm_products(self, bbox, dataset, max_items=500):
+        url = QUrl(API_URL)
+        q = QUrlQuery()
+        q.addQueryItem("datasets", dataset)
+        q.addQueryItem(
+            "bbox",
+            f"{bbox[0]:.8f},{bbox[1]:.8f},{bbox[2]:.8f},{bbox[3]:.8f}",
+        )
+        q.addQueryItem("prodFormats", "GeoTIFF")
+        q.addQueryItem("outputFormat", "JSON")
+        q.addQueryItem("max", str(int(max_items)))
+        url.setQuery(q)
+
+        request = QNetworkRequest(url)
+        request.setRawHeader(b"User-Agent", f"QGIS-USGS-DEM-Tile-Finder/{PLUGIN_VERSION}".encode("utf-8"))
+        return QgsNetworkAccessManager.blockingGet(request, "", True)
+
     def query_usgs(self):
         if not self.display_tiles or not self.utm_crs:
             self._warn(self._t("请先选择区域并生成 DEM Tile。", "Select an area first to build DEM tiles."))
@@ -1159,29 +1176,25 @@ class USGSDEMTileFinderPlugin:
         dataset = self._dataset_for_mode()
         try:
             bbox = self._display_bbox_wgs84()
-            url = QUrl(API_URL)
-            q = QUrlQuery()
-            q.addQueryItem("datasets", dataset)
-            q.addQueryItem(
-                "bbox",
-                f"{bbox[0]:.8f},{bbox[1]:.8f},{bbox[2]:.8f},{bbox[3]:.8f}",
-            )
-            q.addQueryItem("prodFormats", "GeoTIFF")
-            q.addQueryItem("outputFormat", "JSON")
-            q.addQueryItem("max", "1000")
-            url.setQuery(q)
-
             self.dock.set_status(self._t(
                 f"正在查询 {self._mode_label()}…",
                 f"Querying {self._mode_label()}…",
                 f"Consultando {self._mode_label()}…",
                 f"Requête {self._mode_label()}…",
             ))
-            request = QNetworkRequest(url)
-            request.setRawHeader(b"User-Agent", f"QGIS-USGS-DEM-Tile-Finder/{PLUGIN_VERSION}".encode("utf-8"))
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                reply = QgsNetworkAccessManager.blockingGet(request, "", True)
+                reply = self._fetch_tnm_products(bbox, dataset, max_items=500)
+                if reply.error() != QNetworkReply.NetworkError.NoError:
+                    # Retry with tighter required-tiles bbox (or smaller page) when USGS API Gateway times out (504).
+                    fallback_tiles = self.required_tiles if (self.required_tiles and len(self.required_tiles) < len(self.display_tiles)) else self.display_tiles
+                    fallback_bbox = self._display_bbox_wgs84(fallback_tiles)
+                    QgsMessageLog.logMessage(
+                        f"USGS TNMAccess initial query failed ({reply.errorString()}); retrying with tighter bbox.",
+                        "USGS DEM Tile Finder",
+                        Qgis.MessageLevel.Info,
+                    )
+                    reply = self._fetch_tnm_products(fallback_bbox, dataset, max_items=200)
             finally:
                 QApplication.restoreOverrideCursor()
 
@@ -1271,9 +1284,10 @@ class USGSDEMTileFinderPlugin:
             self._populate_table(query_state=self._tr("api_failed"))
             self._error(self._t(f"USGS 查询或解析失败：{exc}", f"USGS query/parse error: {exc}"))
 
-    def _display_bbox_wgs84(self):
-        xs = [x for x, _ in self.display_tiles]
-        ys = [y for _, y in self.display_tiles]
+    def _display_bbox_wgs84(self, tiles=None):
+        target_tiles = tiles if tiles else self.display_tiles
+        xs = [x for x, _ in target_tiles]
+        ys = [y for _, y in target_tiles]
         if self.active_mode in (MODE_USGS_10M, MODE_USGS_30M):
             return float(min(xs)), float(min(ys)), float(max(xs) + 1), float(max(ys) + 1)
 
@@ -2052,17 +2066,18 @@ class USGSDEMTileFinderPlugin:
         ))
 
     def _download_exited(self, downloader):
-        try:
+        if downloader in self.downloaders:
             self.downloaders.remove(downloader)
-        except ValueError as exc:
-            QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+        else:
+            return
 
         self._pump_download_queue()
 
         if not self.downloaders and not self._download_queue and self.dock:
             self.dock.cancel_download_btn.setEnabled(False)
             self._update_overall_download_progress()
-            self.clean_incomplete_files(silent=True)
+            # Defer .part cleanup until QgsFileDownloader finishes closing its QFile handle on Windows.
+            QTimer.singleShot(350, lambda: self.clean_incomplete_files(silent=True))
             # Run unified import (VRT + Clip + Hillshade + Contours + Slope) when batch finishes!
             if (
                 not self._download_cancel_requested

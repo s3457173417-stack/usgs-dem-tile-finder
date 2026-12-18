@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1
+
+- Added automatic USGS TNMAccess 504 Gateway Timeout fallback retry (automatically retries with tighter required-tile bbox when multi-tile metro queries time out);
+- Switched FEMA NFHL overlay to ArcGIS MapServer primary (with WMS fallback) for cleaner legends and zero WMS connection-close warnings;
+- Deferred Windows `.part` cleanup after download exit and guarded duplicate `downloadExited` signals cleanly;
+- Fixed Qt `QGroupBox` single-`&` mnemonic underlines in English section titles and adjusted clip/elevation combobox sizing so Chinese labels never truncate.
+
 ## 0.6.0
 
 - Added **Exact Polygon Mask Clip** (`Polygon Mask` vs `Bounding Box` mode selector on the existing clip row): clips imported DEMs/VRTs strictly to the active Parcel/watershed polygon boundary (+ accurate metric buffer) with clean NoData outside, and safely buffers or falls back for Point/Line layers;

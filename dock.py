@@ -48,7 +48,7 @@ UI_TEXTS = {
             "Locate by address, coordinates, map click, extent, or Parcel layer; import with VRT mosaic, "
             "parcel clipping, contours (ft/m), hillshade & slope."
         ),
-        "sec1": "1. Area Detection & Resolution",
+        "sec1": "1. Area Detection && Resolution",
         "source_label": "Resolution:",
         "locate_label": "Address / Lat,Lon:",
         "locate_placeholder": "e.g. Scottsdale, AZ  or  33.4484, -112.0740  or  85255",
@@ -77,7 +77,7 @@ UI_TEXTS = {
         "open_btn": "Open Product",
         "download_btn": "Download Checked",
         "clear_btn": "Clear",
-        "sec3": "3. Local Cache, Download & Terrain Products",
+        "sec3": "3. Local Cache, Download && Terrain Products",
         "cache_label": "Cache folder:",
         "change_cache": "Change",
         "refresh_local": "Refresh Local Status",
@@ -112,7 +112,7 @@ UI_TEXTS = {
         "progress_idle": "No active downloads.",
         "add_after": "Auto-import after download (applies VRT / Clip / Terrain options)",
         "cancel_dl": "Cancel Downloads",
-        "sec4": "4. Selected Tile Details & Historical Versions",
+        "sec4": "4. Selected Tile Details && Historical Versions",
         "ver_label": "Download version:",
         "ver_tip": "Switch to a specific historical LiDAR year/project for the selected tile.",
         "modes": [
@@ -182,7 +182,7 @@ UI_TEXTS = {
         "clip_buf_label": "外扩：",
         "clip_tip": "按目标地块/流域图层的精确多边形掩膜（外部设 NoData）或外包框裁剪 DEM。",
         "clip_modes": [
-            ("多边形精确裁剪", CLIP_MODE_MASK),
+            ("多边形掩膜", CLIP_MODE_MASK),
             ("矩形外包框", CLIP_MODE_BBOX),
         ],
         "reproject_check": "对齐项目坐标系",
@@ -661,6 +661,7 @@ class FinderDock(QDockWidget):
         self.clip_check = QCheckBox()
         self.clip_check.setChecked(False)
         self.clip_mode_combo = QComboBox()
+        self.clip_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self._populate_clip_mode_combo("en")
         self.clip_mode_combo.setEnabled(False)
         self.clip_buf_label = QLabel()
@@ -685,6 +686,7 @@ class FinderDock(QDockWidget):
         self.reproject_check.setChecked(False)
         self.elev_unit_label = QLabel()
         self.elev_unit_combo = QComboBox()
+        self.elev_unit_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self._populate_elev_unit_combo("en")
         output_opts_row.addWidget(self.reproject_check)
         output_opts_row.addStretch(1)
