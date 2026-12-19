@@ -90,7 +90,7 @@ from .dock import FinderDock
 from .i18n import SUPPORTED_LANG_CODES, SUPPORTED_LANG_SET, TERM_PACKS, translate_text
 
 
-PLUGIN_VERSION = "0.6.2"
+PLUGIN_VERSION = "0.6.3"
 API_URL = "https://tnmaccess.nationalmap.gov/api/v1/products"
 ARCGIS_GEOCODER_URL = (
     "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates"
@@ -466,6 +466,8 @@ class USGSDEMTileFinderPlugin:
 
         request = QNetworkRequest(url)
         request.setRawHeader(b"User-Agent", f"QGIS-USGS-DEM-Tile-Finder/{PLUGIN_VERSION}".encode("utf-8"))
+        if hasattr(request, "setTransferTimeout"):
+            request.setTransferTimeout(15000)
         self.dock.set_status(self._t(
             f"正在地理编码：{query}…",
             f"Geocoding: {query}…",
@@ -1028,7 +1030,7 @@ class USGSDEMTileFinderPlugin:
 
     # ---------------- USGS API ----------------
 
-    def _fetch_tnm_products(self, bbox, dataset, max_items=500):
+    def _fetch_tnm_products(self, bbox, dataset, max_items=300, timeout_ms=22000):
         url = QUrl(API_URL)
         q = QUrlQuery()
         q.addQueryItem("datasets", dataset)
@@ -1043,6 +1045,8 @@ class USGSDEMTileFinderPlugin:
 
         request = QNetworkRequest(url)
         request.setRawHeader(b"User-Agent", f"QGIS-USGS-DEM-Tile-Finder/{PLUGIN_VERSION}".encode("utf-8"))
+        if hasattr(request, "setTransferTimeout"):
+            request.setTransferTimeout(int(timeout_ms))
         return QgsNetworkAccessManager.blockingGet(request, "", True)
 
     def query_usgs(self):
@@ -1061,7 +1065,8 @@ class USGSDEMTileFinderPlugin:
             ))
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                reply = self._fetch_tnm_products(bbox, dataset, max_items=500)
+                init_max = 200 if self.active_mode in (MODE_USGS_10M, MODE_USGS_30M) else 300
+                reply = self._fetch_tnm_products(bbox, dataset, max_items=init_max, timeout_ms=22000)
                 if reply.error() != QNetworkReply.NetworkError.NoError:
                     # Retry with tighter required-tiles bbox (or smaller page) when USGS API Gateway times out (504).
                     fallback_tiles = self.required_tiles if (self.required_tiles and len(self.required_tiles) < len(self.display_tiles)) else self.display_tiles
@@ -1071,7 +1076,7 @@ class USGSDEMTileFinderPlugin:
                         "USGS DEM Tile Finder",
                         Qgis.MessageLevel.Info,
                     )
-                    reply = self._fetch_tnm_products(fallback_bbox, dataset, max_items=200)
+                    reply = self._fetch_tnm_products(fallback_bbox, dataset, max_items=100, timeout_ms=18000)
             finally:
                 QApplication.restoreOverrideCursor()
 
@@ -1166,12 +1171,15 @@ class USGSDEMTileFinderPlugin:
         xs = [x for x, _ in target_tiles]
         ys = [y for _, y in target_tiles]
         if self.active_mode in (MODE_USGS_10M, MODE_USGS_30M):
-            return float(min(xs)), float(min(ys)), float(max(xs) + 1), float(max(ys) + 1)
+            # Inset slightly from exact degree boundaries so USGS does not pull an extra outer ring of tiles.
+            pad = 0.015
+            return float(min(xs)) + pad, float(min(ys)) + pad, float(max(xs) + 1) - pad, float(max(ys) + 1) - pad
 
-        xmin = min(xs) * TILE_SIZE
-        xmax = (max(xs) + 1) * TILE_SIZE
-        ymin = (min(ys) - 1) * TILE_SIZE
-        ymax = max(ys) * TILE_SIZE
+        inset = 50.0
+        xmin = min(xs) * TILE_SIZE + inset
+        xmax = (max(xs) + 1) * TILE_SIZE - inset
+        ymin = (min(ys) - 1) * TILE_SIZE + inset
+        ymax = max(ys) * TILE_SIZE - inset
 
         tr = QgsCoordinateTransform(
             self.utm_crs,
@@ -2091,6 +2099,58 @@ class USGSDEMTileFinderPlugin:
             preferred = max(paths, key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
         self.local_product_paths[tile] = preferred
 
+    @staticmethod
+    def _is_derived_raster_filename(filename):
+        """Return True if filename is a plugin-derived raster (clipped, reprojected, feet, slope, or mosaic)."""
+        low = str(filename or "").lower()
+        if any(
+            marker in low
+            for marker in (
+                "_clipped.",
+                "_slope.",
+                "_slope_",
+                "_mask_buf",
+                "_bbox_buf",
+                "_ft.",
+                "_ft_",
+                "_processed.",
+                "_processed_",
+                "_epsg_",
+                "_projcrs",
+                "_mosaic_",
+            )
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _writable_output_path(path):
+        """Avoid Windows file-lock overwrite failures when an output file is already loaded in QGIS."""
+        if not os.path.exists(path):
+            return path
+        norm_target = os.path.normcase(os.path.abspath(path))
+        in_project = False
+        for lyr in QgsProject.instance().mapLayers().values():
+            try:
+                src = lyr.source().split("|", 1)[0]
+                if src and os.path.normcase(os.path.abspath(src)) == norm_target:
+                    in_project = True
+                    break
+            except Exception as exc:
+                QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+        if not in_project:
+            try:
+                with open(path, "r+b"):
+                    return path
+            except OSError as exc:
+                QgsMessageLog.logMessage(str(exc), "USGS DEM Tile Finder", Qgis.MessageLevel.Info)
+        stem, ext = os.path.splitext(path)
+        for idx in range(2, 100):
+            cand = f"{stem}_{idx}{ext}"
+            if not os.path.exists(cand):
+                return cand
+        return path
+
     def scan_local_cache(self, auto_import=True):
         """Scan GeoTIFFs in the fixed cache and index them by the active mode's tile key."""
         self._ensure_cache_dir()
@@ -2107,9 +2167,8 @@ class USGSDEMTileFinderPlugin:
                 continue
 
             name = path.name
-            # Skip plugin-derived clipped/slope rasters when indexing raw USGS tiles
-            low_name = name.lower()
-            if "_clipped." in low_name or "_slope." in low_name:
+            # Skip ALL plugin-derived rasters (clipped, mask/bbox, reprojected, feet, slope, mosaic)
+            if self._is_derived_raster_filename(name):
                 continue
 
             tile = self._parse_tile_from_filename(name, mode=self.active_mode)
@@ -2540,7 +2599,9 @@ class USGSDEMTileFinderPlugin:
 
                     if use_clip or do_reproj:
                         suffix = "_".join(suffix_parts) if suffix_parts else "processed"
-                        out_path = os.path.join(self.cache_dir, f"{base_name}_{suffix}.tif")
+                        out_path = self._writable_output_path(
+                            os.path.join(self.cache_dir, f"{base_name}_{suffix}.tif")
+                        )
                         opts = gdal.WarpOptions(**warp_kwargs)
                         ds = gdal.Warp(out_path, src_dem_path, options=opts)
                         if ds is not None:
@@ -2560,7 +2621,7 @@ class USGSDEMTileFinderPlugin:
 
         out_unit = ELEV_UNIT_METERS
         if elev_unit == ELEV_UNIT_FEET:
-            ft_path = os.path.join(self.cache_dir, f"{cur_base}_ft.tif")
+            ft_path = self._writable_output_path(os.path.join(self.cache_dir, f"{cur_base}_ft.tif"))
             converted = self._convert_dem_to_feet(cur_path, ft_path)
             if converted:
                 cur_path = converted
@@ -2594,7 +2655,7 @@ class USGSDEMTileFinderPlugin:
         interval_val, unit = self.dock.current_contour_spec()
         interval_native = contour_interval_in_dem_units(interval_val, unit, dem_elev_unit=elev_unit)
         tag = f"{interval_val:g}{unit}"
-        out_path = os.path.join(self.cache_dir, f"{base_name}_contours_{tag}.gpkg")
+        out_path = self._writable_output_path(os.path.join(self.cache_dir, f"{base_name}_contours_{tag}.gpkg"))
 
         try:
             from osgeo import gdal, ogr, osr
@@ -2700,7 +2761,7 @@ class USGSDEMTileFinderPlugin:
 
     def _generate_slope(self, dem_path, base_name, elev_unit=ELEV_UNIT_METERS):
         """Generate terrain slope raster in degrees via GDAL DEMProcessing with latitude & unit scaling."""
-        out_path = os.path.join(self.cache_dir, f"{base_name}_slope.tif")
+        out_path = self._writable_output_path(os.path.join(self.cache_dir, f"{base_name}_slope.tif"))
         try:
             from osgeo import gdal
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3
+
+- Fixed `scan_local_cache()` to skip all plugin-derived GeoTIFFs (`_mask_buf`, `_bbox_buf`, `_epsg_`, `_ft`, `_slope`, `_mosaic_`, etc.) so refreshing or re-importing in the same cache directory never misindexes a clipped or feet-converted raster as a raw USGS source tile;
+- Added `_writable_output_path()` to safely avoid Windows file-lock overwrite errors when re-importing DEMs or contours while previous outputs remain loaded in QGIS;
+- Added explicit transfer timeouts (`15–22 s`) on USGS TNMAccess and geocoder requests plus slight tile-boundary bbox inset to prevent extra outer-ring queries and long UI stalls;
+- Tightened Russian checkbox labels so all 11 languages pass real QGIS 3.44 Desktop testing with zero clipping.
+
 ## 0.6.2
 
 - Expanded UI localization to **11 languages** (`English` default, `简体中文`, `繁體中文`, `Español`, `Français`, `Deutsch`, `Português`, `日本語`, `한국어`, `Italiano`, `Русский`) via a clean dedicated `i18n.py` module, audited in QGIS 3.44.10 LTR with zero text leaks and zero clipped controls.
