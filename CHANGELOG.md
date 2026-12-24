@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.4
+
+- Hardened QGIS 4.x / PyQt6 compatibility across `plugin.py` and `dock.py`: migrated `QgsWkbTypes.GeometryType.PolygonGeometry` / `NullGeometry` checks to `Qgis.GeometryType.Polygon` / `Null` (with safe fallback for QGIS 3.28) and switched `QAction` imports to `qgis.PyQt.QtGui`-first with `QtWidgets` fallback.
+
 ## 0.6.3
 
 - Fixed `scan_local_cache()` to skip all plugin-derived GeoTIFFs (`_mask_buf`, `_bbox_buf`, `_epsg_`, `_ft`, `_slope`, `_mosaic_`, etc.) so refreshing or re-importing in the same cache directory never misindexes a clipped or feet-converted raster as a raw USGS source tile;

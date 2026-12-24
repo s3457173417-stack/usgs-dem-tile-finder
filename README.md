@@ -1,4 +1,4 @@
-# <img src="icon.png" width="38" height="38" align="absmiddle" alt="USGS DEM Tile Finder Logo" /> USGS 3DEP DEM Tile Finder for QGIS (`v0.6.3`)
+# <img src="icon.png" width="38" height="38" align="absmiddle" alt="USGS DEM Tile Finder Logo" /> USGS 3DEP DEM Tile Finder for QGIS (`v0.6.4`)
 
 [![QGIS Plugin](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.latest_version&label=QGIS%20Plugin&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
 [![QGIS Downloads](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fplugins.qgis.org%2Fplugins%2Fusgs_dem_tile_finder%2Fjson&query=%24.downloads&label=QGIS%20Downloads&color=589632&logo=qgis&logoColor=white)](https://plugins.qgis.org/plugins/usgs_dem_tile_finder/)
@@ -14,6 +14,10 @@ Nationwide US **USGS 3DEP Digital Elevation Model (DEM)** toolkit for QGIS (`1m`
 > 💬 **Feedback & Feature Requests / 欢迎大家反馈**: Found a bug, have workflow suggestions, or want new features? Everyone is warmly welcome to share feedback in [**GitHub Discussions**](https://github.com/s3457173417-stack/usgs-dem-tile-finder/discussions) or open a [**GitHub Issue**](https://github.com/s3457173417-stack/usgs-dem-tile-finder/issues) — 非常欢迎大家在讨论区留言交流、反馈使用问题或提出新功能建议！
 
 ---
+
+## What's New in `v0.6.4`
+
+- **QGIS 4.x / PyQt6 Hardening**: Migrated geometry type checks to `Qgis.GeometryType.Polygon` / `Qgis.GeometryType.Null` (with QGIS 3.28 fallback) and updated `QAction` imports to `QtGui`-first so the plugin runs cleanly on both QGIS 3.28+ (PyQt5) and QGIS 4.x (PyQt6).
 
 ## What's New in `v0.6.3`
 

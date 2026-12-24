@@ -11,12 +11,16 @@ from qgis.PyQt.QtCore import Qt, QTimer, QUrl, QUrlQuery, QSettings
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon, QPainter
 from qgis.PyQt.QtNetwork import QNetworkRequest, QNetworkReply
 from qgis.PyQt.QtWidgets import (
-    QAction,
     QApplication,
     QFileDialog,
     QMessageBox,
     QTableWidgetItem,
 )
+
+try:
+    from qgis.PyQt.QtGui import QAction
+except ImportError:
+    from qgis.PyQt.QtWidgets import QAction
 
 try:
     from qgis.PyQt.QtCore import QMetaType
@@ -58,6 +62,17 @@ from qgis.core import (
 )
 from qgis.gui import QgsMapToolEmitPoint
 
+_POLYGON_GEOMETRY = (
+    Qgis.GeometryType.Polygon
+    if hasattr(Qgis, "GeometryType") and hasattr(Qgis.GeometryType, "Polygon")
+    else QgsWkbTypes.GeometryType.PolygonGeometry
+)
+_NULL_GEOMETRY = (
+    Qgis.GeometryType.Null
+    if hasattr(Qgis, "GeometryType") and hasattr(Qgis.GeometryType, "Null")
+    else QgsWkbTypes.GeometryType.NullGeometry
+)
+
 from .core_logic import (
     CLIP_MODE_BBOX,
     CLIP_MODE_MASK,
@@ -90,7 +105,7 @@ from .dock import FinderDock
 from .i18n import SUPPORTED_LANG_CODES, SUPPORTED_LANG_SET, TERM_PACKS, translate_text
 
 
-PLUGIN_VERSION = "0.6.3"
+PLUGIN_VERSION = "0.6.4"
 API_URL = "https://tnmaccess.nationalmap.gov/api/v1/products"
 ARCGIS_GEOCODER_URL = (
     "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates"
@@ -777,7 +792,7 @@ class USGSDEMTileFinderPlugin:
                 return False
             if not lyr.isValid():
                 return False
-            if lyr.geometryType() == QgsWkbTypes.GeometryType.NullGeometry:
+            if lyr.geometryType() == _NULL_GEOMETRY:
                 return False
             return True
 
@@ -2350,7 +2365,7 @@ class USGSDEMTileFinderPlugin:
                 g.transform(to_metric)
             if buf_m > 0:
                 g = g.buffer(float(buf_m), 12)
-            if g.isEmpty() or g.type() != QgsWkbTypes.GeometryType.PolygonGeometry:
+            if g.isEmpty() or g.type() != _POLYGON_GEOMETRY:
                 continue
             if to_dst is not None:
                 g.transform(to_dst)

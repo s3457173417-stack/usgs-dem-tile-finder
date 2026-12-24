@@ -3,11 +3,16 @@
 from qgis.PyQt.QtCore import Qt, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
-    QAction, QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QSpinBox, QCheckBox, QComboBox, QTableWidget, QHeaderView,
     QTextBrowser, QAbstractItemView, QGroupBox, QProgressBar, QSizePolicy,
     QLineEdit, QScrollArea, QFrame, QMenu
 )
+
+try:
+    from qgis.PyQt.QtGui import QAction
+except ImportError:
+    from qgis.PyQt.QtWidgets import QAction
 
 from .core_logic import (
     CLIP_MODE_MASK,
